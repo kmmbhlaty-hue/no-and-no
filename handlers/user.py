@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import random
@@ -18,6 +19,7 @@ from aiogram.types import (
 
 from config import Config
 from database import Database, get_vip_tier
+from media_utils import send_section_media
 from otp_utils import get_country_flag
 from poller import active_order_keyboard, dispatch_stock_alerts, format_active_order_text
 
@@ -259,16 +261,33 @@ async def cmd_start(
 
     tier_name, cashback_rate, _ = get_vip_tier(int(user.get("completed_count", 0)))
     welcome_ticket = "\n🎁 حصلت على <b>1 تذكرة حظ مجانية</b> — جرب <b>🎰 صندوق الحظ</b>!" if is_new else ""
-    await message.answer(
-        f"أهلاً بك يا <b>{user['full_name']}</b> في أذكى بوت أرقام افتراضية 🚀\n\n"
-        f"🆔 معرفك: <code>{user['user_id']}</code>\n"
-        f"🏅 رتبتك: <b>{tier_name}</b> (كاش باك {int(cashback_rate * 100)}%)\n"
-        f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n"
-        f"🎟 تذاكر الحظ: <b>{user.get('tickets', 0)}</b>"
-        f"{welcome_ticket}",
-        reply_markup=main_menu_keyboard(),
-        parse_mode="HTML",
+    welcome_caption = (
+        f"╔═══❖ <b>مرحباً بك في البوت الذكي</b> ❖═══╗\n"
+        f"┃ 👤 <b>الاسم:</b> {user['full_name']}\n"
+        f"┃ 🆔 <b>المعرف:</b> <code>{user['user_id']}</code>\n"
+        f"┃ 🏅 <b>الرتبة:</b> {tier_name} (كاش باك {int(cashback_rate * 100)}%)\n"
+        f"┃ 💰 <b>الرصيد:</b> <b>{user['balance']:.2f}$</b>\n"
+        f"┃ 🎟 <b>تذاكر الحظ:</b> <b>{user.get('tickets', 0)}</b>\n"
+        f"╚══════════════════════╝"
+        f"{welcome_ticket}"
     )
+    await send_section_media(
+        bot=bot,
+        db=db,
+        chat_id=message.chat.id,
+        section="welcome",
+        caption=welcome_caption,
+        reply_markup=main_menu_keyboard(),
+    )
+    quick_inline = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📱 اطلب رقم الآن", callback_data="go_buy"),
+                InlineKeyboardButton(text="🎰 افتح صندوق الحظ", callback_data="open_box"),
+            ]
+        ]
+    )
+    await message.answer("⚡ <b>اختصارات سريعة:</b>", reply_markup=quick_inline, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "check_sub")
@@ -301,22 +320,35 @@ async def show_balance(
     comp = int(user.get("completed_count", 0))
     tier_name, cashback_rate, next_thresh = get_vip_tier(comp)
     next_line = (
-        f"📈 متبقي <b>{next_thresh - comp}</b> طلبات للترقية للرتبة التالية!"
+        f"📈 متبقي <b>{next_thresh - comp}</b> طلبات للترقية!"
         if next_thresh
         else "👑 أنت في أعلى رتبة VIP!"
     )
     fav = user.get("favorite_range") or "غير محدد"
-    await message.answer(
-        f"👤 <b>ملفك الشخصي ونظام الـ VIP</b>\n\n"
-        f"🆔 <b>المعرف (ID):</b> <code>{user['user_id']}</code>\n"
-        f"💰 <b>الرصيد:</b> {user['balance']:.2f}$\n"
-        f"🏅 <b>الرتبة الحالية:</b> {tier_name} (كاش باك {int(cashback_rate * 100)}%)\n"
-        f"✅ <b>الطلبات المكتملة:</b> {comp}\n"
-        f"{next_line}\n\n"
-        f"🎟 <b>تذاكر الحظ:</b> {user.get('tickets', 0)}\n"
-        f"👥 <b>الإحالات:</b> {user.get('referrals_count', 0)}\n"
-        f"⭐ <b>النطاق المفضل:</b> {fav}",
-        parse_mode="HTML",
+    stats = await db.get_user_detailed_stats(user["user_id"])
+    streak = int(user.get("daily_streak") or 0)
+
+    vip_caption = (
+        f"╔═══❖ <b>ملفك الشخصي & VIP</b> ❖═══╗\n"
+        f"┃ 🆔 <b>المعرف:</b> <code>{user['user_id']}</code>\n"
+        f"┃ 💰 <b>الرصيد:</b> <b>{user['balance']:.2f}$</b>\n"
+        f"┃ 🏅 <b>الرتبة:</b> {tier_name} (كاش باك {int(cashback_rate * 100)}%)\n"
+        f"┃ {next_line}\n"
+        f"┣━━━━━━━━━━━━━━━━━━━━━━┫\n"
+        f"┃ ✅ <b>الطلبات الناجحة:</b> {stats['completed_orders']} / {stats['total_orders']}\n"
+        f"┃ 💵 <b>إجمالي الإنفاق:</b> {stats['total_spent']:.2f}$\n"
+        f"┃ 💎 <b>إجمالي الكاش باك:</b> {stats['total_cashback']:.2f}$\n"
+        f"┃ 🔥 <b>سلسلة الحضور:</b> {streak}/7 أيام\n"
+        f"┃ 🎟 <b>تذاكر الحظ:</b> {user.get('tickets', 0)} | 👥 <b>الإحالات:</b> {user.get('referrals_count', 0)}\n"
+        f"┃ ⭐ <b>المفضلة:</b> {fav}\n"
+        f"╚══════════════════════╝"
+    )
+    await send_section_media(
+        bot=bot,
+        db=db,
+        chat_id=message.chat.id,
+        section="vip",
+        caption=vip_caption,
     )
 
 
@@ -336,14 +368,24 @@ async def mystery_box_menu(
             [InlineKeyboardButton(text="🎰 افتح الصندوق الآن (1 تذكرة)", callback_data="open_box")]
         ]
     )
-    await message.answer(
-        f"🎰 <b>صندوق الحظ (Mystery Box)</b>\n\n"
-        f"🎟 <b>تذاكرك المتاحة:</b> {tickets}\n\n"
-        f"🎁 <b>الجوائز الممكنة:</b>\n"
-        f"• 0.05$ — 0.10$ — 0.25$ — 0.50$ — 🏆 الجائزة الكبرى 1.00$!\n\n"
-        f"💡 تكسب تذكرة مجانية مع كل طلب ناجح أو إحالة صديق!",
-        reply_markup=kb,
-        parse_mode="HTML",
+    box_caption = (
+        f"╔═══❖ <b>صندوق الحظ (Mystery Box)</b> ❖═══╗\n"
+        f"┃ 🎟 <b>تذاكرك المتاحة:</b> <b>{tickets}</b>\n"
+        f"┃\n"
+        f"┃ 🎁 <b>الجوائز الممكنة:</b>\n"
+        f"┃ • 0.05$ — 0.10$ — 0.25$ — 0.50$\n"
+        f"┃ • 🏆 <b>الجائزة الكبرى: 1.00$!</b>\n"
+        f"┃\n"
+        f"┃ 💡 تكسب تذكرة مع كل طلب ناجح أو إحالة!\n"
+        f"╚═══════════════════════════╝"
+    )
+    await send_section_media(
+        bot=bot,
+        db=db,
+        chat_id=message.chat.id,
+        section="box",
+        caption=box_caption,
+        inline_markup=kb,
     )
 
 
@@ -361,9 +403,28 @@ async def cb_open_box(callback: CallbackQuery, db: Database) -> None:
         await callback.answer("❌ معندكش تذاكر كافية! أكمل طلباً أو ادعُ صديقاً.", show_alert=True)
         return
 
-    emoji = "🏆🔥" if prize >= 0.5 else "🎉"
+    await callback.answer("🎰 جاري فتح الصندوق...")
     if callback.message:
-        await callback.message.edit_text(
+        is_media = bool(callback.message.photo or callback.message.animation or callback.message.video)
+        frames = [
+            "🎰 <b>[ 🍒 | 🪙 | 💎 ]</b>\n⏳ جاري تدوير العجلة...",
+            "🎰 <b>[ 💎 | 🪙 | 🏆 ]</b>\n✨ اقتربت الجائزة...",
+        ]
+        target_msg = callback.message
+        if is_media:
+            target_msg = await callback.message.answer(frames[0], parse_mode="HTML")
+        else:
+            await target_msg.edit_text(frames[0], parse_mode="HTML")
+
+        await asyncio.sleep(0.55)
+        try:
+            await target_msg.edit_text(frames[1], parse_mode="HTML")
+            await asyncio.sleep(0.55)
+        except Exception:
+            pass
+
+        emoji = "🏆🔥" if prize >= 0.5 else "🎉"
+        await target_msg.edit_text(
             f"{emoji} <b>مبروك! فتحت صندوق الحظ وربحت: +{prize:.2f}$</b>\n\n"
             f"💰 <b>رصيدك الحالي:</b> {new_bal:.2f}$\n"
             f"🎟 <b>التذاكر المتبقية:</b> {rem_tickets}",
@@ -376,7 +437,6 @@ async def cb_open_box(callback: CallbackQuery, db: Database) -> None:
             else None,
             parse_mode="HTML",
         )
-    await callback.answer(f"ربحت +{prize:.2f}$!")
 
 
 # ---------- Daily Bonus & Referrals & Leaderboard ----------
@@ -394,20 +454,27 @@ async def daily_bonus_handler(
         await message.answer("⚠️ الهدية اليومية متوقفة حالياً من الإدارة.")
         return
 
-    ok, remaining = await db.claim_daily_bonus(user["user_id"], bonus)
+    ok, remaining, streak, reward, bonus_tickets = await db.claim_daily_bonus(user["user_id"], bonus)
     if ok:
         updated = await db.get_user(user["user_id"])
-        bal = float(updated["balance"]) if updated else bonus
+        bal = float(updated["balance"]) if updated else reward
+        bar = "🟩" * streak + "⬜" * (7 - streak)
+        ticket_line = "\n🎟 <b>مكافأة اليوم السابع: +1 تذكرة حظ!</b>" if bonus_tickets else ""
         await message.answer(
-            f"🎁 <b>مبروك! حصلت على الهدية اليومية: +{bonus:.2f}$</b>\n"
+            f"🎁 <b>مبروك! حصلت على الهدية اليومية: +{reward:.2f}$</b>\n"
+            f"🔥 <b>سلسلة الحضور:</b> اليوم {streak}/7\n"
+            f"{bar}"
+            f"{ticket_line}\n"
             f"💰 رصيدك الجديد: <b>{bal:.2f}$</b>",
             parse_mode="HTML",
         )
     else:
         hours = remaining // 3600
         mins = (remaining % 3600) // 60
+        bar = "🟩" * streak + "⬜" * (7 - streak)
         await message.answer(
-            f"⏳ لقد حصلت على هديتك اليوم بالفعل.\n"
+            f"⏳ لقد حصلت على هديتك اليوم بالفعل (سلسلة {streak}/7).\n"
+            f"{bar}\n"
             f"حاول مرة أخرى بعد <b>{hours} ساعة و {mins} دقيقة</b>.",
             parse_mode="HTML",
         )
@@ -772,21 +839,51 @@ async def start_order_flow(
         )
         return
 
-    await message.answer(
-        f"📲 <b>اختر التطبيق المطلوب تفعيله:</b>\n"
-        f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>",
-        reply_markup=build_services_keyboard(),
-        parse_mode="HTML",
+    await send_section_media(
+        bot=bot,
+        db=db,
+        chat_id=message.chat.id,
+        section="buy",
+        caption=(
+            f"📲 <b>اختر التطبيق المطلوب تفعيله:</b>\n"
+            f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n"
+            f"🔥 النطاقات مرتبة تلقائياً حسب أعلى نسبة نجاح وسرعة!"
+        ),
+        inline_markup=build_services_keyboard(),
     )
+
+
+@router.callback_query(F.data == "go_buy")
+async def cb_go_buy(callback: CallbackQuery, db: Database) -> None:
+    ranges = await db.get_available_ranges()
+    if not ranges:
+        await callback.answer("⚠️ لا توجد أرقام متاحة حالياً.", show_alert=True)
+        return
+    if callback.message:
+        await callback.message.answer(
+            "📲 <b>اختر التطبيق المطلوب تفعيله:</b>",
+            reply_markup=build_services_keyboard(),
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+
+async def _edit_msg_or_caption(
+    msg: Message, text: str, reply_markup: InlineKeyboardMarkup | None = None
+) -> None:
+    if msg.photo or msg.video or msg.animation:
+        await msg.edit_caption(caption=text, reply_markup=reply_markup, parse_mode="HTML")
+    else:
+        await msg.edit_text(text=text, reply_markup=reply_markup, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "back_srv")
 async def back_to_services(callback: CallbackQuery) -> None:
     if callback.message:
-        await callback.message.edit_text(
+        await _edit_msg_or_caption(
+            callback.message,
             "📲 <b>اختر التطبيق المطلوب تفعيله:</b>",
             reply_markup=build_services_keyboard(),
-            parse_mode="HTML",
         )
     await callback.answer()
 
@@ -803,11 +900,11 @@ async def select_service(callback: CallbackQuery, db: Database) -> None:
     price = await db.get_number_price()
     kb = build_ranges_keyboard(ranges, page=0, price=price, service_code=service_code)
     if callback.message:
-        await callback.message.edit_text(
+        await _edit_msg_or_caption(
+            callback.message,
             f"📌 <b>التطبيق:</b> {service_label}\n"
             f"🌍 <b>اختر الدولة / النطاق (مرتبة حسب أعلى نسبة نجاح):</b>",
             reply_markup=kb,
-            parse_mode="HTML",
         )
     await callback.answer()
 

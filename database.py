@@ -90,6 +90,7 @@ class Database:
                 tickets INTEGER NOT NULL DEFAULT 1,
                 favorite_range TEXT,
                 last_daily_bonus TEXT,
+                daily_streak INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -188,6 +189,7 @@ class Database:
         await self._ensure_column("users", "tickets", "INTEGER NOT NULL DEFAULT 1")
         await self._ensure_column("users", "favorite_range", "TEXT")
         await self._ensure_column("users", "last_daily_bonus", "TEXT")
+        await self._ensure_column("users", "daily_streak", "INTEGER NOT NULL DEFAULT 0")
 
         await self._ensure_column("numbers_cache", "fail_streak", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("numbers_cache", "cooldown_until", "TEXT")
@@ -333,26 +335,64 @@ class Database:
         await self.conn.commit()
         return True
 
-    async def claim_daily_bonus(self, user_id: int, amount: float) -> tuple[bool, int]:
+    async def claim_daily_bonus(self, user_id: int, base_amount: float) -> tuple[bool, int, int, float, int]:
+        """Claim daily bonus with streak multiplier. Returns (ok, remaining_sec, new_streak, reward, bonus_tickets)."""
         user = await self.get_user(user_id)
         if not user:
-            return False, 0
+            return False, 0, 0, 0.0, 0
 
         now_dt = datetime.now(timezone.utc)
         last_raw = user.get("last_daily_bonus")
+        old_streak = int(user.get("daily_streak") or 0)
         if last_raw:
             last_dt = datetime.fromisoformat(last_raw)
             next_dt = last_dt + timedelta(hours=24)
             if now_dt < next_dt:
-                return False, int((next_dt - now_dt).total_seconds())
+                return False, int((next_dt - now_dt).total_seconds()), old_streak, 0.0, 0
+            # Reset streak if missed more than 48h
+            if now_dt > last_dt + timedelta(hours=48):
+                old_streak = 0
+
+        new_streak = 1 if old_streak >= 7 else old_streak + 1
+        multiplier = 1.0 + (new_streak - 1) * 0.25  # Day 1: 1.0x ... Day 7: 2.5x
+        reward = round(base_amount * multiplier, 2)
+        bonus_tickets = 1 if new_streak == 7 else 0
 
         await self.conn.execute(
-            "UPDATE users SET balance = balance + ?, last_daily_bonus = ? WHERE user_id = ?",
-            (amount, now_dt.isoformat(), user_id),
+            "UPDATE users SET balance = balance + ?, tickets = tickets + ?, last_daily_bonus = ?, daily_streak = ? "
+            "WHERE user_id = ?",
+            (reward, bonus_tickets, now_dt.isoformat(), new_streak, user_id),
         )
-        await self.log_tx(user_id, "daily_bonus", amount, "الهدية اليومية")
+        await self.log_tx(user_id, "daily_bonus", reward, f"الهدية اليومية (سلسلة يوم {new_streak})")
         await self.conn.commit()
-        return True, 0
+        return True, 0, new_streak, reward, bonus_tickets
+
+    async def get_user_detailed_stats(self, user_id: int) -> dict[str, Any]:
+        async with self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_orders,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_orders,
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN price ELSE 0 END), 0.0) AS total_spent
+            FROM orders WHERE user_id = ?
+            """,
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        async with self.conn.execute(
+            "SELECT COALESCE(SUM(amount), 0.0) AS cb FROM transactions WHERE user_id = ? AND tx_type = 'cashback'",
+            (user_id,),
+        ) as cur:
+            cb_row = await cur.fetchone()
+
+        total = int(row["total_orders"]) if row else 0
+        comp = int(row["completed_orders"]) if row else 0
+        return {
+            "total_orders": total,
+            "completed_orders": comp,
+            "total_spent": float(row["total_spent"]) if row else 0.0,
+            "total_cashback": float(cb_row["cb"]) if cb_row else 0.0,
+        }
 
     async def add_balance(self, user_id: int, amount: float, reason: str = "تعديل إداري") -> float:
         await self.conn.execute(

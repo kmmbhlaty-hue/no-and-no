@@ -58,6 +58,7 @@ async def cmd_admin(message: Message, config: Config, db: Database) -> None:
         "• <code>/setsupport @username</code> — تعيين حساب الدعم\n"
         "• <code>/maintenance on|off</code> — تفعيل/إيقاف وضع الصيانة\n"
         "• <code>/resetburn</code> — تصفير حظر الأرقام المحروقة\n"
+        "• <code>/setmedia القسم</code> — رد على صورة/فيديو/GIF لتغيير مظهر البوت\n"
         "• <code>/ban USER_ID</code> / <code>/unban USER_ID</code> — حظر/فك حظر\n"
         "• <code>/broadcast النص</code> — إذاعة للجميع",
         reply_markup=admin_keyboard(),
@@ -292,6 +293,48 @@ async def cmd_reset_burn(message: Message, config: Config, db: Database) -> None
         return
     cleared = await db.reset_all_burn_guard()
     await message.answer(f"✅ تم تصفير حظر الأرقام المحروقة لـ <b>{cleared}</b> رقم.", parse_mode="HTML")
+
+
+@router.message(Command("setmedia"))
+async def cmd_set_media(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    valid_sections = ("welcome", "buy", "box", "vip", "support")
+    parts = (message.text or "").split()
+    if len(parts) < 2 or parts[1].lower() not in valid_sections:
+        await message.answer(
+            "🖼 <b>تخصيص صور وفيديوهات الأوامر:</b>\n\n"
+            "قم بالرد (Reply) على أي <b>صورة أو فيديو أو GIF</b> بالأمر:\n"
+            "<code>/setmedia welcome</code>\n\n"
+            f"الأقسام المتاحة: <code>{', '.join(valid_sections)}</code>\n"
+            "ولإرجاع الافتراضي: <code>/setmedia welcome reset</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    section = parts[1].lower()
+    if len(parts) >= 3 and parts[2].lower() == "reset":
+        await db.set_setting(f"media_{section}", "")
+        await message.answer(f"✅ تم إرجاع الميديا الافتراضية لقسم <code>{section}</code>.", parse_mode="HTML")
+        return
+
+    rep = message.reply_to_message
+    if not rep:
+        await message.answer("❌ يرجى الرد (Reply) على صورة أو فيديو أو GIF بهذا الأمر.")
+        return
+
+    if rep.video:
+        val = f"video:{rep.video.file_id}"
+    elif rep.animation:
+        val = f"animation:{rep.animation.file_id}"
+    elif rep.photo:
+        val = f"photo:{rep.photo[-1].file_id}"
+    else:
+        await message.answer("❌ الرسالة المُشار إليها لا تحتوي على صورة أو فيديو أو GIF.")
+        return
+
+    await db.set_setting(f"media_{section}", val)
+    await message.answer(f"✅ تم حفظ الميديا الجديدة لقسم <code>{section}</code> بنجاح!", parse_mode="HTML")
 
 
 @router.message(Command("setref"))
