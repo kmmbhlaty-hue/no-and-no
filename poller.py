@@ -3,10 +3,11 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from database import Database, make_message_fingerprint
 from ivasms_client import IvasmsApiError, IvasmsClient
-from otp_utils import extract_otp
+from otp_utils import extract_otp, get_country_flag
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,62 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
+def build_progress_bar(created_at: str, expires_at: str) -> str:
+    now = datetime.now(timezone.utc)
+    start = _parse_iso(created_at) or now
+    end = _parse_iso(expires_at) or now
+    total = max(1.0, (end - start).total_seconds())
+    remaining = max(0.0, (end - now).total_seconds())
+    elapsed_ratio = min(1.0, max(0.0, (total - remaining) / total))
+
+    filled = round(elapsed_ratio * 10)
+    bar = "▓" * filled + "░" * (10 - filled)
+    mins = int(remaining // 60)
+    secs = int(remaining % 60)
+    return f"[{bar}] ⏳ متبقي {mins:02d}:{secs:02d}"
+
+
+def format_active_order_text(order: dict) -> str:
+    flag = get_country_flag(order["range_name"])
+    bar = build_progress_bar(order["created_at"], order["expires_at"])
+    return (
+        f"📱 <b>طلب رقم نشط #{order['id']}</b>\n\n"
+        f"📌 <b>التطبيق:</b> {order.get('service', 'عام')}\n"
+        f"{flag} <b>النطاق:</b> {order['range_name']}\n"
+        f"📞 <b>الرقم (اضغط للنسخ):</b> <code>{order['number']}</code>\n"
+        f"💵 <b>السعر عند وصول الكود:</b> {float(order['price']):.2f}$\n\n"
+        f"{bar}"
+    )
+
+
+def active_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔄 تغيير الرقم", callback_data=f"swap:{order_id}"),
+                InlineKeyboardButton(text="❌ إلغاء الطلب", callback_data=f"cancel:{order_id}"),
+            ]
+        ]
+    )
+
+
+async def dispatch_stock_alerts(bot: Bot, db: Database) -> None:
+    alerts = await db.pop_stock_alerts_for_available_ranges()
+    for uid, rname in alerts:
+        flag = get_country_flag(rname)
+        try:
+            await bot.send_message(
+                uid,
+                f"🔔 <b>تنبيه توفر أرقام!</b>\n\n"
+                f"توفرت الآن أرقام جديدة في النطاق:\n"
+                f"{flag} <b>{rname}</b>\n\n"
+                f"اضغط على <b>📱 طلب رقم جديد</b> أو <b>⚡ شراء سريع</b> للحصول على رقم قبل نفاد الكمية!",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
 async def poll_messages_loop(
     bot: Bot,
     db: Database,
@@ -32,26 +89,41 @@ async def poll_messages_loop(
     """
     Centralized background poller.
     Respects iVASMS 10 req/min limit by polling /messages once every interval_seconds
-    for all active orders at once.
+    for all active orders at once, and updates live progress bars.
     """
-    cleanup_counter = 0
+    cycle = 0
     while True:
         try:
             # 1. Expire timed-out orders and notify users
             expired_orders = await db.expire_stale_orders()
             for order in expired_orders:
                 try:
-                    await bot.send_message(
-                        chat_id=order["user_id"],
-                        text=(
-                            f"⏰ <b>انتهت مهلة الطلب #{order['id']}</b>\n"
-                            f"الرقم: <code>{order['number']}</code>\n"
-                            f"لم يتم استلام أي كود، ولم يتم خصم أي رصيد من حسابك."
-                        ),
-                        parse_mode="HTML",
-                    )
+                    if order.get("chat_id") and order.get("message_id"):
+                        await bot.edit_message_text(
+                            chat_id=order["chat_id"],
+                            message_id=order["message_id"],
+                            text=(
+                                f"⏰ <b>انتهت مهلة الطلب #{order['id']}</b>\n"
+                                f"📞 الرقم: <code>{order['number']}</code>\n"
+                                f"لم يتم استلام أي كود، ولم يتم خصم أي رصيد من حسابك."
+                            ),
+                            parse_mode="HTML",
+                        )
+                    else:
+                        await bot.send_message(
+                            chat_id=order["user_id"],
+                            text=(
+                                f"⏰ <b>انتهت مهلة الطلب #{order['id']}</b>\n"
+                                f"📞 الرقم: <code>{order['number']}</code>\n"
+                                f"لم يتم استلام أي كود، ولم يتم خصم أي رصيد من حسابك."
+                            ),
+                            parse_mode="HTML",
+                        )
                 except Exception as e:
                     logger.warning("Failed to notify user %s on expiry: %s", order["user_id"], e)
+
+            if expired_orders:
+                await dispatch_stock_alerts(bot, db)
 
             # 2. Only poll iVASMS API if there is at least 1 active order
             active_orders = await db.get_active_orders()
@@ -60,13 +132,11 @@ async def poll_messages_loop(
                 res = await client.get_messages(start_date=yesterday, per_page=200)
                 messages = res.get("data", [])
 
-                # Map active orders by normalized number
                 orders_by_number: dict[str, list[dict]] = {}
                 for order in active_orders:
                     num = str(order["number"]).lstrip("+").strip()
                     orders_by_number.setdefault(num, []).append(order)
 
-                # Process oldest first so chronological order is preserved
                 for msg in reversed(messages):
                     fp = make_message_fingerprint(msg)
                     if await db.is_message_seen(fp):
@@ -82,7 +152,6 @@ async def poll_messages_loop(
                         if order["status"] != "active":
                             continue
                         order_dt = _parse_iso(order["created_at"])
-                        # Deliver only messages received at/after order creation (with 30s clock tolerance)
                         if msg_dt and order_dt and msg_dt < (order_dt - timedelta(seconds=30)):
                             continue
 
@@ -100,17 +169,27 @@ async def poll_messages_loop(
 
                         if completed:
                             order["status"] = "completed"
-                            otp_line = f"🔑 <b>الكود:</b> <code>{otp}</code>\n" if otp else ""
+                            cashback = float(completed.get("cashback", 0.0))
+                            vip_tier = completed.get("vip_tier", "🥉 برونزي")
+                            otp_line = f"🔑 <b>الكود (اضغط للنسخ):</b> <code>{otp}</code>\n" if otp else ""
+                            cb_line = (
+                                f"💎 <b>كاش باك ({vip_tier}):</b> +{cashback:.2f}$\n"
+                                if cashback > 0
+                                else ""
+                            )
                             try:
                                 await bot.send_message(
                                     chat_id=order["user_id"],
                                     text=(
-                                        f"✅ <b>وصلت رسالة جديدة للطلب #{order['id']}</b>\n\n"
+                                        f"✅ <b>وصل الكود للطلب #{order['id']}!</b>\n\n"
+                                        f"📌 <b>التطبيق:</b> {order.get('service', 'عام')}\n"
                                         f"📱 <b>الرقم:</b> <code>{order['number']}</code>\n"
                                         f"🏷 <b>المصدر:</b> {source}\n"
                                         f"{otp_line}"
-                                        f"💬 <b>نص الرسالة:</b>\n<code>{text_body}</code>\n\n"
-                                        f"💰 تم خصم <b>{order['price']:.2f}</b> من رصيدك."
+                                        f"💬 <b>الرسالة:</b>\n<code>{text_body}</code>\n\n"
+                                        f"💰 تم خصم <b>{order['price']:.2f}$</b>\n"
+                                        f"{cb_line}"
+                                        f"🎟 حصلت على <b>+1 تذكرة حظ</b>!"
                                     ),
                                     parse_mode="HTML",
                                 )
@@ -120,10 +199,27 @@ async def poll_messages_loop(
                                 )
                         break
 
-            cleanup_counter += 1
-            if cleanup_counter >= 300:
+                # 3. Update live progress bar every 2nd cycle (~24s) for remaining active orders
+                if cycle % 2 == 1:
+                    for order in active_orders:
+                        if order["status"] != "active":
+                            continue
+                        if order.get("chat_id") and order.get("message_id"):
+                            try:
+                                await bot.edit_message_text(
+                                    chat_id=order["chat_id"],
+                                    message_id=order["message_id"],
+                                    text=format_active_order_text(order),
+                                    reply_markup=active_order_keyboard(order["id"]),
+                                    parse_mode="HTML",
+                                )
+                            except Exception:
+                                pass
+
+            cycle += 1
+            if cycle >= 300:
                 await db.cleanup_seen_messages(days=5)
-                cleanup_counter = 0
+                cycle = 0
 
         except IvasmsApiError as e:
             logger.warning("iVASMS API error in poller: %s", e)

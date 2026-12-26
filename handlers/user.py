@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import random
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -16,8 +17,9 @@ from aiogram.types import (
 )
 
 from config import Config
-from database import Database
+from database import Database, get_vip_tier
 from otp_utils import get_country_flag
+from poller import active_order_keyboard, dispatch_stock_alerts, format_active_order_text
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -49,10 +51,12 @@ def _range_id(range_name: str) -> str:
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📱 طلب رقم جديد"), KeyboardButton(text="💰 رصيدي")],
+            [KeyboardButton(text="📱 طلب رقم جديد"), KeyboardButton(text="⚡ شراء سريع")],
+            [KeyboardButton(text="💰 حسابي و VIP"), KeyboardButton(text="🎰 صندوق الحظ")],
             [KeyboardButton(text="🎁 الهدية اليومية"), KeyboardButton(text="👥 دعوة الأصدقاء")],
             [KeyboardButton(text="🎫 كود شحن"), KeyboardButton(text="💸 تحويل رصيد")],
-            [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="💳 شحن / دعم")],
+            [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="🏆 المتصدرين")],
+            [KeyboardButton(text="🔔 تنبيهات التوفر"), KeyboardButton(text="💳 شحن / دعم")],
         ],
         resize_keyboard=True,
     )
@@ -68,6 +72,19 @@ def build_services_keyboard() -> InlineKeyboardMarkup:
         ]
         rows.append(row)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _format_range_button(item: dict[str, Any], price: float) -> str:
+    rname = item["range_name"]
+    count = item["available_count"]
+    flag = get_country_flag(rname)
+    sr = item.get("success_rate")
+    avg_sec = item.get("avg_sec")
+    badge = ""
+    if sr is not None:
+        speed = f" ⚡{avg_sec}ث" if avg_sec is not None else ""
+        badge = f" 🔥{sr}%{speed}"
+    return f"{flag} {rname} ({count}){badge} - {price:.2f}$"
 
 
 def build_ranges_keyboard(
@@ -86,12 +103,10 @@ def build_ranges_keyboard(
     ]
     for item in slice_items:
         rname = item["range_name"]
-        count = item["available_count"]
-        flag = get_country_flag(rname)
         buttons.append(
             [
                 InlineKeyboardButton(
-                    text=f"{flag} {rname} ({count}) - {price:.2f}$",
+                    text=_format_range_button(item, price),
                     callback_data=f"pick:{service_code}:{_range_id(rname)}",
                 )
             ]
@@ -116,6 +131,12 @@ def build_ranges_keyboard(
 
     buttons.append([InlineKeyboardButton(text="🔙 رجوع للتطبيقات", callback_data="back_srv")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def _order_keyboard_with_fav(order_id: int, range_name: str) -> InlineKeyboardMarkup:
+    base = active_order_keyboard(order_id).inline_keyboard
+    base.append([InlineKeyboardButton(text="⭐ حفظ النطاق كمفضل", callback_data=f"fav:{_range_id(range_name)}")])
+    return InlineKeyboardMarkup(inline_keyboard=base)
 
 
 async def _get_missing_channels(
@@ -193,7 +214,6 @@ async def cmd_start(
         await message.answer("🚫 حسابك محظور من استخدام البوت.")
         return
 
-    # Handle referral deep link: /start ref_12345
     if is_new and command.args and command.args.startswith("ref_"):
         ref_raw = command.args[4:]
         if ref_raw.isdigit():
@@ -204,7 +224,7 @@ async def cmd_start(
                     await bot.send_message(
                         ref_id,
                         f"🎉 <b>إحالة جديدة!</b>\n"
-                        f"انضم مستخدم جديد عبر رابطك وحصلت على <b>+{reward:.2f}$</b> مكافأة.",
+                        f"انضم مستخدم جديد عبر رابطك وحصلت على <b>+{reward:.2f}$</b> و<b>+1 🎟 تذكرة حظ</b>!",
                         parse_mode="HTML",
                     )
                 except Exception:
@@ -219,11 +239,15 @@ async def cmd_start(
         )
         return
 
+    tier_name, cashback_rate, _ = get_vip_tier(int(user.get("completed_count", 0)))
+    welcome_ticket = "\n🎁 حصلت على <b>1 تذكرة حظ مجانية</b> — جرب <b>🎰 صندوق الحظ</b>!" if is_new else ""
     await message.answer(
-        f"أهلاً بك يا <b>{user['full_name']}</b> في بوت الأرقام الافتراضية 📱\n\n"
+        f"أهلاً بك يا <b>{user['full_name']}</b> في أذكى بوت أرقام افتراضية 🚀\n\n"
         f"🆔 معرفك: <code>{user['user_id']}</code>\n"
-        f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n\n"
-        f"✨ اختر من القائمة بالأسفل لطلب رقم، الحصول على هدية يومية، أو دعوة أصدقائك.",
+        f"🏅 رتبتك: <b>{tier_name}</b> (كاش باك {int(cashback_rate * 100)}%)\n"
+        f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n"
+        f"🎟 تذاكر الحظ: <b>{user.get('tickets', 0)}</b>"
+        f"{welcome_ticket}",
         reply_markup=main_menu_keyboard(),
         parse_mode="HTML",
     )
@@ -247,7 +271,7 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot, db: Database, config: 
     await callback.answer("تم التفعيل ✅")
 
 
-@router.message(F.text == "💰 رصيدي")
+@router.message(F.text == "💰 حسابي و VIP")
 async def show_balance(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -255,14 +279,89 @@ async def show_balance(
     user = await _ensure_access(message, bot, db, config)
     if not user:
         return
+
+    comp = int(user.get("completed_count", 0))
+    tier_name, cashback_rate, next_thresh = get_vip_tier(comp)
+    next_line = (
+        f"📈 متبقي <b>{next_thresh - comp}</b> طلبات للترقية للرتبة التالية!"
+        if next_thresh
+        else "👑 أنت في أعلى رتبة VIP!"
+    )
+    fav = user.get("favorite_range") or "غير محدد"
     await message.answer(
-        f"💰 <b>رصيدك الحالي:</b> {user['balance']:.2f}$\n"
-        f"👥 <b>عدد إحالاتك:</b> {user.get('referrals_count', 0)}\n"
-        f"🆔 <b>معرف حسابك للشحن:</b> <code>{user['user_id']}</code>",
+        f"👤 <b>ملفك الشخصي ونظام الـ VIP</b>\n\n"
+        f"🆔 <b>المعرف (ID):</b> <code>{user['user_id']}</code>\n"
+        f"💰 <b>الرصيد:</b> {user['balance']:.2f}$\n"
+        f"🏅 <b>الرتبة الحالية:</b> {tier_name} (كاش باك {int(cashback_rate * 100)}%)\n"
+        f"✅ <b>الطلبات المكتملة:</b> {comp}\n"
+        f"{next_line}\n\n"
+        f"🎟 <b>تذاكر الحظ:</b> {user.get('tickets', 0)}\n"
+        f"👥 <b>الإحالات:</b> {user.get('referrals_count', 0)}\n"
+        f"⭐ <b>النطاق المفضل:</b> {fav}",
         parse_mode="HTML",
     )
 
 
+# ---------- Mystery Box ----------
+@router.message(F.text == "🎰 صندوق الحظ")
+async def mystery_box_menu(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+
+    tickets = int(user.get("tickets", 0))
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎰 افتح الصندوق الآن (1 تذكرة)", callback_data="open_box")]
+        ]
+    )
+    await message.answer(
+        f"🎰 <b>صندوق الحظ (Mystery Box)</b>\n\n"
+        f"🎟 <b>تذاكرك المتاحة:</b> {tickets}\n\n"
+        f"🎁 <b>الجوائز الممكنة:</b>\n"
+        f"• 0.05$ — 0.10$ — 0.25$ — 0.50$ — 🏆 الجائزة الكبرى 1.00$!\n\n"
+        f"💡 تكسب تذكرة مجانية مع كل طلب ناجح أو إحالة صديق!",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "open_box")
+async def cb_open_box(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user:
+        return
+
+    prizes = [0.05, 0.10, 0.25, 0.50, 1.00]
+    weights = [40, 30, 18, 9, 3]
+    prize = random.choices(prizes, weights=weights, k=1)[0]
+
+    ok, new_bal, rem_tickets = await db.consume_ticket_and_add_prize(callback.from_user.id, prize)
+    if not ok:
+        await callback.answer("❌ معندكش تذاكر كافية! أكمل طلباً أو ادعُ صديقاً.", show_alert=True)
+        return
+
+    emoji = "🏆🔥" if prize >= 0.5 else "🎉"
+    if callback.message:
+        await callback.message.edit_text(
+            f"{emoji} <b>مبروك! فتحت صندوق الحظ وربحت: +{prize:.2f}$</b>\n\n"
+            f"💰 <b>رصيدك الحالي:</b> {new_bal:.2f}$\n"
+            f"🎟 <b>التذاكر المتبقية:</b> {rem_tickets}",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🎰 افتح صندوق آخر", callback_data="open_box")]
+                ]
+            )
+            if rem_tickets > 0
+            else None,
+            parse_mode="HTML",
+        )
+    await callback.answer(f"ربحت +{prize:.2f}$!")
+
+
+# ---------- Daily Bonus & Referrals & Leaderboard ----------
 @router.message(F.text == "🎁 الهدية اليومية")
 async def daily_bonus_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -311,12 +410,88 @@ async def referral_handler(
     await message.answer(
         f"👥 <b>نظام دعوة الأصدقاء (الإحالات)</b>\n\n"
         f"🔗 <b>رابط الدعوة الخاص بك:</b>\n<code>{link}</code>\n\n"
-        f"💵 <b>مكافأتك لكل صديق جديد:</b> {reward:.2f}$\n"
+        f"💵 <b>مكافأتك لكل صديق جديد:</b> {reward:.2f}$ + 🎟 1 تذكرة حظ\n"
         f"📊 <b>إجمالي دعواتك:</b> {user.get('referrals_count', 0)} صديق",
         parse_mode="HTML",
     )
 
 
+@router.message(F.text == "🏆 المتصدرين")
+async def leaderboard_handler(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+
+    top = await db.get_leaderboard(limit=10)
+    if not top:
+        await message.answer("🏆 قائمة المتصدرين فارغة حالياً — كن أول المتصدرين!")
+        return
+
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 <b>أفضل 10 مستخدمين في البوت:</b>\n"]
+    for idx, row in enumerate(top):
+        m = medals[idx] if idx < 3 else f"#{idx + 1}"
+        name = (row["full_name"] or "مستخدم")[:18]
+        lines.append(
+            f"{m} <b>{name}</b> — ✅ {row['completed_count']} طلب | 👥 {row['referrals_count']} إحالة"
+        )
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+# ---------- Stock Alerts ----------
+@router.message(F.text == "🔔 تنبيهات التوفر")
+async def stock_alerts_menu(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+
+    all_ranges = await db.get_all_cached_ranges()
+    available = {r["range_name"] for r in await db.get_available_ranges()}
+    out_of_stock = [r for r in all_ranges if r not in available]
+
+    if not out_of_stock:
+        await message.answer("✅ كل النطاقات المتاحة لديها أرقام جاهزة الآن! لا يوجد نطاقات منتهية.")
+        return
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"🔔 {get_country_flag(r)} {r}",
+                callback_data=f"alert:{_range_id(r)}",
+            )
+        ]
+        for r in out_of_stock[:12]
+    ]
+    await message.answer(
+        "🔔 <b>تنبيهات توفر الأرقام</b>\n"
+        "اختر نطاقاً مخلصاً حالياً ليصلك إشعار فوري أول ما تتوفر فيه أرقام:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("alert:"))
+async def cb_add_alert(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user:
+        return
+    target_hash = callback.data.split(":", 1)[1]  # type: ignore[union-attr]
+    all_ranges = await db.get_all_cached_ranges()
+    chosen = next((r for r in all_ranges if _range_id(r) == target_hash), None)
+    if not chosen:
+        await callback.answer("⚠️ لم يتم العثور على النطاق.", show_alert=True)
+        return
+
+    await db.add_stock_alert(callback.from_user.id, chosen)
+    await callback.answer(f"🔔 تم تفعيل التنبيه لـ {chosen}!", show_alert=True)
+
+
+# ---------- Support, Orders, Vouchers, Transfers ----------
 @router.message(F.text == "💳 شحن / دعم")
 async def support_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -333,10 +508,11 @@ async def support_handler(
         f"🆔 <b>معرف حسابك (ID):</b> <code>{user['user_id']}</code>\n"
         f"💰 <b>رصيدك الحالي:</b> {user['balance']:.2f}$\n"
         f"{support_line}\n"
-        f"ℹ️ <b>طريقة الاستخدام:</b>\n"
-        f"1️⃣ اختر <b>📱 طلب رقم جديد</b> ← التطبيق ← الدولة.\n"
-        f"2️⃣ استلم الرقم واستخدمه، وسيصلك الكود خلال {config.otp_timeout_minutes} دقائق.\n"
-        f"3️⃣ إذا لم يصلك الكود يمكنك <b>تغيير الرقم</b> أو <b>إلغاء الطلب</b> بدون خصم أي رصيد.",
+        f"ℹ️ <b>مميزات البوت الحصرية:</b>\n"
+        f"• 🔥 تقييم حي لنسبة نجاح وسرعة كل دولة.\n"
+        f"• 🛡 حماية ضد الأرقام المحروقة.\n"
+        f"• 💎 كاش باك تلقائي مع رتبة VIP + تذاكر حظ.\n"
+        f"• ⚡ شراء سريع بضغطة واحدة من النطاق المفضل.",
         parse_mode="HTML",
     )
 
@@ -372,7 +548,6 @@ async def show_orders(
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
-# ---------- Gift Voucher Redemption ----------
 @router.message(F.text == "🎫 كود شحن")
 async def voucher_prompt(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -411,7 +586,6 @@ async def voucher_process(message: Message, db: Database, state: FSMContext) -> 
         await message.answer(msg, reply_markup=main_menu_keyboard())
 
 
-# ---------- Balance Transfer ----------
 @router.message(F.text == "💸 تحويل رصيد")
 async def transfer_prompt(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -485,6 +659,59 @@ async def transfer_amount(
             pass
 
 
+# ---------- 1-Tap Quick Buy ----------
+@router.message(F.text == "⚡ شراء سريع")
+async def quick_buy_handler(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+
+    fav = user.get("favorite_range")
+    if not fav:
+        await message.answer(
+            "⭐ لم تقم بحفظ نطاق مفضل بعد!\n"
+            "اطلب رقم من <b>📱 طلب رقم جديد</b> واضغط على <b>⭐ حفظ النطاق كمفضل</b> لاستخدام الشراء السريع مستقبلاً.",
+            parse_mode="HTML",
+        )
+        return
+
+    price = await db.get_number_price()
+    if float(user["balance"]) < price:
+        await message.answer(
+            f"❌ رصيدك غير كافٍ للشراء السريع! المطلوب <b>{price:.2f}$</b> ورصيدك <b>{user['balance']:.2f}$</b>.",
+            parse_mode="HTML",
+        )
+        return
+
+    num_row = await db.pick_free_number(fav)
+    if not num_row:
+        await db.add_stock_alert(user["user_id"], fav)
+        await message.answer(
+            f"⚠️ النطاق المفضل <b>{fav}</b> نفدت أرقامه حالياً.\n"
+            f"🔔 فعّلت لك تنبيه تلقائي أول ما يتوفر فيه رقم!",
+            parse_mode="HTML",
+        )
+        return
+
+    order = await db.create_order(
+        user_id=user["user_id"],
+        number=num_row["number"],
+        range_name=fav,
+        price=price,
+        timeout_minutes=config.otp_timeout_minutes,
+        service="⚡ شراء سريع",
+    )
+    sent = await message.answer(
+        format_active_order_text(order),
+        reply_markup=_order_keyboard_with_fav(order["id"], fav),
+        parse_mode="HTML",
+    )
+    await db.set_order_message(order["id"], sent.chat.id, sent.message_id)
+
+
 # ---------- Order Flow: Service -> Country/Range -> Number ----------
 @router.message(F.text == "📱 طلب رقم جديد")
 async def start_order_flow(
@@ -499,7 +726,8 @@ async def start_order_flow(
     if not ranges:
         await message.answer(
             "⚠️ لا توجد أرقام متاحة حالياً.\n"
-            "لو أنت الأدمن، استخدم /admin واضغط على مزامنة الأرقام."
+            "يمكنك تفعيل إشعار التوفر من <b>🔔 تنبيهات التوفر</b>.",
+            parse_mode="HTML",
         )
         return
 
@@ -536,7 +764,7 @@ async def select_service(callback: CallbackQuery, db: Database) -> None:
     if callback.message:
         await callback.message.edit_text(
             f"📌 <b>التطبيق:</b> {service_label}\n"
-            f"🌍 <b>اختر الدولة / النطاق المطلوب:</b>",
+            f"🌍 <b>اختر الدولة / النطاق (مرتبة حسب أعلى نسبة نجاح):</b>",
             reply_markup=kb,
             parse_mode="HTML",
         )
@@ -609,15 +837,18 @@ async def noop_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-def _order_actions_keyboard(order_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🔄 تغيير الرقم", callback_data=f"swap:{order_id}"),
-                InlineKeyboardButton(text="❌ إلغاء الطلب", callback_data=f"cancel:{order_id}"),
-            ]
-        ]
-    )
+@router.callback_query(F.data.startswith("fav:"))
+async def cb_toggle_fav(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user:
+        return
+    target_hash = callback.data.split(":", 1)[1]  # type: ignore[union-attr]
+    all_ranges = await db.get_all_cached_ranges()
+    chosen = next((r for r in all_ranges if _range_id(r) == target_hash), None)
+    if not chosen:
+        await callback.answer("⚠️ تعذر حفظ النطاق.", show_alert=True)
+        return
+    await db.set_favorite_range(callback.from_user.id, chosen)
+    await callback.answer(f"⭐ تم حفظ {chosen} للشراء السريع!", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("pick:"))
@@ -660,24 +891,19 @@ async def pick_number(callback: CallbackQuery, db: Database, config: Config) -> 
         timeout_minutes=config.otp_timeout_minutes,
         service=service_label,
     )
-    flag = get_country_flag(chosen_range)
 
     if callback.message:
-        await callback.message.answer(
-            f"📱 <b>تم حجز الرقم بنجاح! (طلب #{order['id']})</b>\n\n"
-            f"📌 <b>التطبيق:</b> {service_label}\n"
-            f"{flag} <b>النطاق:</b> {chosen_range}\n"
-            f"📞 <b>الرقم (اضغط للنسخ):</b> <code>{order['number']}</code>\n"
-            f"💵 <b>السعر عند وصول الكود:</b> {price:.2f}$\n\n"
-            f"⏳ في انتظار وصول الكود خلال {config.otp_timeout_minutes} دقائق...",
-            reply_markup=_order_actions_keyboard(order["id"]),
+        sent = await callback.message.answer(
+            format_active_order_text(order),
+            reply_markup=_order_keyboard_with_fav(order["id"], chosen_range),
             parse_mode="HTML",
         )
+        await db.set_order_message(order["id"], sent.chat.id, sent.message_id)
     await callback.answer("✅ تم حجز الرقم")
 
 
 @router.callback_query(F.data.startswith("swap:"))
-async def swap_number(callback: CallbackQuery, db: Database, config: Config) -> None:
+async def swap_number(callback: CallbackQuery, db: Database, config: Config, bot: Bot) -> None:
     if not callback.from_user:
         return
     order_id = int(callback.data.split(":", 1)[1])  # type: ignore[union-attr]
@@ -690,23 +916,21 @@ async def swap_number(callback: CallbackQuery, db: Database, config: Config) -> 
         await callback.answer(f"⚠️ {err}", show_alert=True)
         return
 
-    flag = get_country_flag(new_order["range_name"])
     if callback.message:
         await callback.message.edit_text(
-            f"🔄 <b>تم تغيير الرقم! (طلب جديد #{new_order['id']})</b>\n\n"
-            f"📌 <b>التطبيق:</b> {new_order.get('service', 'عام')}\n"
-            f"{flag} <b>النطاق:</b> {new_order['range_name']}\n"
-            f"📞 <b>الرقم الجديد:</b> <code>{new_order['number']}</code>\n"
-            f"💵 <b>السعر عند وصول الكود:</b> {new_order['price']:.2f}$\n\n"
-            f"⏳ في انتظار وصول الكود خلال {config.otp_timeout_minutes} دقائق...",
-            reply_markup=_order_actions_keyboard(new_order["id"]),
+            format_active_order_text(new_order),
+            reply_markup=_order_keyboard_with_fav(new_order["id"], new_order["range_name"]),
             parse_mode="HTML",
         )
+        await db.set_order_message(
+            new_order["id"], callback.message.chat.id, callback.message.message_id
+        )
+    await dispatch_stock_alerts(bot, db)
     await callback.answer("✅ تم تغيير الرقم")
 
 
 @router.callback_query(F.data.startswith("cancel:"))
-async def cancel_order(callback: CallbackQuery, db: Database) -> None:
+async def cancel_order(callback: CallbackQuery, db: Database, bot: Bot) -> None:
     if not callback.from_user:
         return
     order_id = int(callback.data.split(":", 1)[1])  # type: ignore[union-attr]
@@ -720,4 +944,5 @@ async def cancel_order(callback: CallbackQuery, db: Database) -> None:
             f"❌ <b>تم إلغاء الطلب #{order_id} بنجاح.</b>\nلم يتم خصم أي رصيد.",
             parse_mode="HTML",
         )
+    await dispatch_stock_alerts(bot, db)
     await callback.answer("تم الإلغاء")

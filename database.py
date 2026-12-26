@@ -16,6 +16,17 @@ def make_message_fingerprint(msg: dict[str, Any]) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
+def get_vip_tier(completed_orders: int) -> tuple[str, float, int | None]:
+    """Return (tier_name, cashback_rate, next_tier_threshold)."""
+    if completed_orders >= 30:
+        return "💎 VIP", 0.12, None
+    if completed_orders >= 15:
+        return "🥇 ذهبي", 0.07, 30
+    if completed_orders >= 5:
+        return "🥈 فضي", 0.03, 15
+    return "🥉 برونزي", 0.0, 5
+
+
 class Database:
     def __init__(
         self,
@@ -67,6 +78,9 @@ class Database:
                 is_banned INTEGER NOT NULL DEFAULT 0,
                 referred_by INTEGER,
                 referrals_count INTEGER NOT NULL DEFAULT 0,
+                completed_count INTEGER NOT NULL DEFAULT 0,
+                tickets INTEGER NOT NULL DEFAULT 1,
+                favorite_range TEXT,
                 last_daily_bonus TEXT,
                 created_at TEXT NOT NULL
             );
@@ -77,6 +91,8 @@ class Database:
                 rate REAL NOT NULL DEFAULT 0.0,
                 currency TEXT NOT NULL DEFAULT 'USD',
                 assigned_at TEXT,
+                fail_streak INTEGER NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
                 updated_at TEXT NOT NULL
             );
 
@@ -91,6 +107,8 @@ class Database:
                 otp_code TEXT,
                 full_message TEXT,
                 source TEXT,
+                chat_id INTEGER,
+                message_id INTEGER,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 completed_at TEXT
@@ -123,13 +141,29 @@ class Database:
                 redeemed_at TEXT NOT NULL,
                 PRIMARY KEY (code, user_id)
             );
+
+            CREATE TABLE IF NOT EXISTS stock_alerts (
+                user_id INTEGER NOT NULL,
+                range_name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, range_name)
+            );
             """
         )
         # Safe migrations for existing DBs
         await self._ensure_column("users", "referred_by", "INTEGER")
         await self._ensure_column("users", "referrals_count", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("users", "completed_count", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("users", "tickets", "INTEGER NOT NULL DEFAULT 1")
+        await self._ensure_column("users", "favorite_range", "TEXT")
         await self._ensure_column("users", "last_daily_bonus", "TEXT")
+
+        await self._ensure_column("numbers_cache", "fail_streak", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("numbers_cache", "cooldown_until", "TEXT")
+
         await self._ensure_column("orders", "service", "TEXT NOT NULL DEFAULT 'عام'")
+        await self._ensure_column("orders", "chat_id", "INTEGER")
+        await self._ensure_column("orders", "message_id", "INTEGER")
 
         defaults = {
             "default_price": str(self.default_price),
@@ -177,20 +211,19 @@ class Database:
     async def get_support_username(self) -> str:
         return (await self.get_setting("support_username", "")).strip()
 
-    # ---------- Users & Referrals ----------
+    # ---------- Users, VIP, Tickets & Favorites ----------
     async def upsert_user(
         self,
         user_id: int,
         username: str | None,
         full_name: str,
     ) -> tuple[dict[str, Any], bool]:
-        """Insert or update user. Returns (user_dict, is_new_user)."""
         existing = await self.get_user(user_id)
         now = utc_now_iso()
         await self.conn.execute(
             """
-            INSERT INTO users (user_id, username, full_name, balance, is_banned, created_at)
-            VALUES (?, ?, ?, 0.0, 0, ?)
+            INSERT INTO users (user_id, username, full_name, balance, is_banned, tickets, created_at)
+            VALUES (?, ?, ?, 0.0, 0, 1, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
                 full_name = excluded.full_name
@@ -219,14 +252,14 @@ class Database:
             (referrer_id, user_id),
         )
         await self.conn.execute(
-            "UPDATE users SET balance = balance + ?, referrals_count = referrals_count + 1 WHERE user_id = ?",
+            "UPDATE users SET balance = balance + ?, referrals_count = referrals_count + 1, tickets = tickets + 1 "
+            "WHERE user_id = ?",
             (reward, referrer_id),
         )
         await self.conn.commit()
         return True
 
     async def claim_daily_bonus(self, user_id: int, amount: float) -> tuple[bool, int]:
-        """Claim daily bonus if 24h passed. Returns (success, remaining_seconds)."""
         user = await self.get_user(user_id)
         if not user:
             return False, 0
@@ -254,6 +287,33 @@ class Database:
         await self.conn.commit()
         user = await self.get_user(user_id)
         return float(user["balance"]) if user else 0.0
+
+    async def add_tickets(self, user_id: int, count: int) -> int:
+        await self.conn.execute(
+            "UPDATE users SET tickets = MAX(0, tickets + ?) WHERE user_id = ?",
+            (count, user_id),
+        )
+        await self.conn.commit()
+        user = await self.get_user(user_id)
+        return int(user["tickets"]) if user else 0
+
+    async def consume_ticket_and_add_prize(self, user_id: int, prize: float) -> tuple[bool, float, int]:
+        cur = await self.conn.execute(
+            "UPDATE users SET tickets = tickets - 1, balance = balance + ? WHERE user_id = ? AND tickets >= 1",
+            (prize, user_id),
+        )
+        await self.conn.commit()
+        if cur.rowcount == 0:
+            return False, 0.0, 0
+        user = await self.get_user(user_id)
+        return True, float(user["balance"]) if user else prize, int(user["tickets"]) if user else 0
+
+    async def set_favorite_range(self, user_id: int, range_name: str | None) -> None:
+        await self.conn.execute(
+            "UPDATE users SET favorite_range = ? WHERE user_id = ?",
+            (range_name, user_id),
+        )
+        await self.conn.commit()
 
     async def transfer_balance(self, from_id: int, to_id: int, amount: float) -> tuple[bool, str]:
         if from_id == to_id:
@@ -291,6 +351,15 @@ class Database:
         async with self.conn.execute("SELECT user_id FROM users WHERE is_banned = 0") as cur:
             rows = await cur.fetchall()
             return [int(r["user_id"]) for r in rows]
+
+    async def get_leaderboard(self, limit: int = 10) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT full_name, completed_count, referrals_count FROM users "
+            "WHERE is_banned = 0 AND (completed_count > 0 OR referrals_count > 0) "
+            "ORDER BY completed_count DESC, referrals_count DESC LIMIT ?",
+            (limit,),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
 
     async def get_bot_stats(self) -> dict[str, Any]:
         stats: dict[str, Any] = {}
@@ -349,7 +418,7 @@ class Database:
         await self.conn.commit()
         return True, "✅ تم شحن الكود بنجاح!", amount
 
-    # ---------- Numbers Cache ----------
+    # ---------- Numbers Cache, Burn-Guard & Stock Alerts ----------
     async def replace_numbers_cache(self, items: list[dict[str, Any]]) -> int:
         now = utc_now_iso()
         await self.conn.execute("DELETE FROM numbers_cache")
@@ -376,18 +445,77 @@ class Database:
         await self.conn.commit()
         return len(rows)
 
+    async def mark_number_failed(self, number: str) -> None:
+        async with self.conn.execute(
+            "SELECT fail_streak FROM numbers_cache WHERE number = ?", (number,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return
+        streak = int(row["fail_streak"]) + 1
+        cooldown = (
+            (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            if streak >= 3
+            else None
+        )
+        await self.conn.execute(
+            "UPDATE numbers_cache SET fail_streak = ?, cooldown_until = ? WHERE number = ?",
+            (streak, cooldown, number),
+        )
+        await self.conn.commit()
+
+    async def reset_number_streak(self, number: str) -> None:
+        await self.conn.execute(
+            "UPDATE numbers_cache SET fail_streak = 0, cooldown_until = NULL WHERE number = ?",
+            (number,),
+        )
+        await self.conn.commit()
+
+    async def get_range_metrics(self) -> dict[str, dict[str, Any]]:
+        """Compute live success rate (%) and avg OTP speed (seconds) per range."""
+        sql = """
+            SELECT
+                range_name,
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                AVG(
+                    CASE WHEN status = 'completed' AND completed_at IS NOT NULL
+                    THEN (julianday(completed_at) - julianday(created_at)) * 86400.0
+                    ELSE NULL END
+                ) AS avg_sec
+            FROM orders
+            WHERE status IN ('completed', 'expired', 'cancelled')
+            GROUP BY range_name
+        """
+        metrics: dict[str, dict[str, Any]] = {}
+        async with self.conn.execute(sql) as cur:
+            for r in await cur.fetchall():
+                total = int(r["total"])
+                comp = int(r["completed"])
+                rate = round((comp / total) * 100) if total >= 3 else None
+                avg_sec = round(float(r["avg_sec"])) if r["avg_sec"] is not None else None
+                metrics[r["range_name"]] = {
+                    "success_rate": rate,
+                    "avg_sec": avg_sec,
+                    "total": total,
+                }
+        return metrics
+
     async def get_available_ranges(self, query: str | None = None) -> list[dict[str, Any]]:
+        now = utc_now_iso()
         if query:
             sql = """
                 SELECT n.range_name, COUNT(*) AS available_count
                 FROM numbers_cache n
                 LEFT JOIN orders o
                     ON o.number = n.number AND o.status = 'active'
-                WHERE o.id IS NULL AND LOWER(n.range_name) LIKE ?
+                WHERE o.id IS NULL
+                  AND (n.cooldown_until IS NULL OR n.cooldown_until <= ?)
+                  AND LOWER(n.range_name) LIKE ?
                 GROUP BY n.range_name
                 ORDER BY available_count DESC, n.range_name ASC
             """
-            params: tuple[Any, ...] = (f"%{query.strip().lower()}%",)
+            params: tuple[Any, ...] = (now, f"%{query.strip().lower()}%")
         else:
             sql = """
                 SELECT n.range_name, COUNT(*) AS available_count
@@ -395,44 +523,92 @@ class Database:
                 LEFT JOIN orders o
                     ON o.number = n.number AND o.status = 'active'
                 WHERE o.id IS NULL
+                  AND (n.cooldown_until IS NULL OR n.cooldown_until <= ?)
                 GROUP BY n.range_name
                 ORDER BY available_count DESC, n.range_name ASC
             """
-            params = ()
+            params = (now,)
 
         async with self.conn.execute(sql, params) as cur:
-            rows = await cur.fetchall()
-            return [dict(r) for r in rows]
+            rows = [dict(r) for r in await cur.fetchall()]
+
+        metrics = await self.get_range_metrics()
+        for r in rows:
+            m = metrics.get(r["range_name"], {})
+            r["success_rate"] = m.get("success_rate")
+            r["avg_sec"] = m.get("avg_sec")
+
+        # Sort highest success rate first (if known), then by available count
+        rows.sort(
+            key=lambda x: (
+                x["success_rate"] if x["success_rate"] is not None else -1,
+                x["available_count"],
+            ),
+            reverse=True,
+        )
+        return rows
+
+    async def get_all_cached_ranges(self) -> list[str]:
+        async with self.conn.execute("SELECT DISTINCT range_name FROM numbers_cache ORDER BY range_name") as cur:
+            return [str(r["range_name"]) for r in await cur.fetchall()]
 
     async def pick_free_number(
         self, range_name: str, exclude_number: str | None = None
     ) -> dict[str, Any] | None:
+        now = utc_now_iso()
         if exclude_number:
             sql = """
                 SELECT n.*
                 FROM numbers_cache n
                 LEFT JOIN orders o
                     ON o.number = n.number AND o.status = 'active'
-                WHERE n.range_name = ? AND n.number != ? AND o.id IS NULL
-                ORDER BY RANDOM()
+                WHERE n.range_name = ?
+                  AND n.number != ?
+                  AND o.id IS NULL
+                  AND (n.cooldown_until IS NULL OR n.cooldown_until <= ?)
+                ORDER BY n.fail_streak ASC, RANDOM()
                 LIMIT 1
             """
-            params: tuple[Any, ...] = (range_name, exclude_number)
+            params: tuple[Any, ...] = (range_name, exclude_number, now)
         else:
             sql = """
                 SELECT n.*
                 FROM numbers_cache n
                 LEFT JOIN orders o
                     ON o.number = n.number AND o.status = 'active'
-                WHERE n.range_name = ? AND o.id IS NULL
-                ORDER BY RANDOM()
+                WHERE n.range_name = ?
+                  AND o.id IS NULL
+                  AND (n.cooldown_until IS NULL OR n.cooldown_until <= ?)
+                ORDER BY n.fail_streak ASC, RANDOM()
                 LIMIT 1
             """
-            params = (range_name,)
+            params = (range_name, now)
 
         async with self.conn.execute(sql, params) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def add_stock_alert(self, user_id: int, range_name: str) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO stock_alerts (user_id, range_name, created_at) VALUES (?, ?, ?)",
+            (user_id, range_name, utc_now_iso()),
+        )
+        await self.conn.commit()
+
+    async def pop_stock_alerts_for_available_ranges(self) -> list[tuple[int, str]]:
+        available = {r["range_name"] for r in await self.get_available_ranges()}
+        if not available:
+            return []
+        async with self.conn.execute("SELECT user_id, range_name FROM stock_alerts") as cur:
+            rows = await cur.fetchall()
+        matches = [(int(r["user_id"]), str(r["range_name"])) for r in rows if r["range_name"] in available]
+        for uid, rname in matches:
+            await self.conn.execute(
+                "DELETE FROM stock_alerts WHERE user_id = ? AND range_name = ?", (uid, rname)
+            )
+        if matches:
+            await self.conn.commit()
+        return matches
 
     # ---------- Orders ----------
     async def create_order(
@@ -455,6 +631,13 @@ class Database:
         )
         await self.conn.commit()
         return await self.get_order(cur.lastrowid)  # type: ignore[arg-type, return-value]
+
+    async def set_order_message(self, order_id: int, chat_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            "UPDATE orders SET chat_id = ?, message_id = ? WHERE id = ?",
+            (chat_id, message_id, order_id),
+        )
+        await self.conn.commit()
 
     async def swap_order_number(
         self,
@@ -500,12 +683,15 @@ class Database:
             return [dict(r) for r in rows]
 
     async def cancel_order(self, order_id: int, user_id: int) -> bool:
+        order = await self.get_order(order_id)
         cur = await self.conn.execute(
             "UPDATE orders SET status = 'cancelled', completed_at = ? "
             "WHERE id = ? AND user_id = ? AND status = 'active'",
             (utc_now_iso(), order_id, user_id),
         )
         await self.conn.commit()
+        if cur.rowcount > 0 and order:
+            await self.mark_number_failed(order["number"])
         return cur.rowcount > 0
 
     async def complete_order_and_charge(
@@ -518,6 +704,12 @@ class Database:
         order = await self.get_order(order_id)
         if not order or order["status"] != "active":
             return None
+
+        user = await self.get_user(int(order["user_id"]))
+        completed_before = int(user.get("completed_count", 0)) if user else 0
+        tier_name, cashback_rate, _ = get_vip_tier(completed_before)
+        price = float(order["price"])
+        cashback = round(price * cashback_rate, 4)
 
         now = utc_now_iso()
         await self.conn.execute(
@@ -533,11 +725,23 @@ class Database:
             (otp_code, full_message, source, now, order_id),
         )
         await self.conn.execute(
-            "UPDATE users SET balance = MAX(0.0, balance - ?) WHERE user_id = ?",
-            (float(order["price"]), int(order["user_id"])),
+            """
+            UPDATE users
+            SET balance = MAX(0.0, balance - ? + ?),
+                completed_count = completed_count + 1,
+                tickets = tickets + 1
+            WHERE user_id = ?
+            """,
+            (price, cashback, int(order["user_id"])),
         )
         await self.conn.commit()
-        return await self.get_order(order_id)
+        await self.reset_number_streak(order["number"])
+
+        updated = await self.get_order(order_id)
+        if updated:
+            updated["cashback"] = cashback
+            updated["vip_tier"] = tier_name
+        return updated
 
     async def expire_stale_orders(self) -> list[dict[str, Any]]:
         now = utc_now_iso()
@@ -554,6 +758,8 @@ class Database:
                 (now, now),
             )
             await self.conn.commit()
+            for o in expired:
+                await self.mark_number_failed(o["number"])
         return expired
 
     # ---------- Seen Messages ----------

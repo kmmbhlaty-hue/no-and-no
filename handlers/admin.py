@@ -8,6 +8,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from config import Config
 from database import Database
 from ivasms_client import IvasmsApiError, IvasmsClient
+from poller import dispatch_stock_alerts
 
 router = Router()
 
@@ -47,6 +48,7 @@ async def cmd_admin(message: Message, config: Config, db: Database) -> None:
         f"📞 الدعم الفني: <code>{support}</code>\n\n"
         "<b>الأوامر المتاحة:</b>\n"
         "• <code>/addbal USER_ID AMOUNT</code> — شحن/خصم رصيد\n"
+        "• <code>/giveticket USER_ID COUNT</code> — منح تذاكر حظ\n"
         "• <code>/genkey AMOUNT USES</code> — إنشاء كود شحن/هدية\n"
         "• <code>/setprice AMOUNT</code> — تغيير سعر الرقم\n"
         "• <code>/setref AMOUNT</code> — تغيير مكافأة الإحالة\n"
@@ -61,7 +63,9 @@ async def cmd_admin(message: Message, config: Config, db: Database) -> None:
 
 
 @router.callback_query(F.data == "adm:sync")
-async def cb_sync_numbers(callback: CallbackQuery, config: Config, db: Database, client: IvasmsClient) -> None:
+async def cb_sync_numbers(
+    callback: CallbackQuery, config: Config, db: Database, client: IvasmsClient, bot: Bot
+) -> None:
     if not _is_admin(callback.from_user.id if callback.from_user else None, config):
         await callback.answer("غير مصرح", show_alert=True)
         return
@@ -70,6 +74,7 @@ async def cb_sync_numbers(callback: CallbackQuery, config: Config, db: Database,
     try:
         items = await client.get_all_numbers()
         count = await db.replace_numbers_cache(items)
+        await dispatch_stock_alerts(bot, db)
         if callback.message:
             await callback.message.answer(f"✅ تمت المزامنة بنجاح! عدد الأرقام المحفوظة: <b>{count}</b>", parse_mode="HTML")
     except IvasmsApiError as e:
@@ -154,6 +159,34 @@ async def cmd_add_balance(message: Message, config: Config, db: Database) -> Non
     await message.answer(
         f"✅ تم تحديث رصيد المستخدم <code>{target_id}</code>.\n"
         f"💰 الرصيد الجديد: <b>{new_bal:.2f}$</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("giveticket"))
+async def cmd_give_ticket(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3:
+        await message.answer("الاستخدام: <code>/giveticket USER_ID COUNT</code>", parse_mode="HTML")
+        return
+    try:
+        target_id = int(parts[1])
+        count = int(parts[2])
+    except ValueError:
+        await message.answer("❌ تأكد من كتابة رقم المستخدم والعدد بشكل صحيح.")
+        return
+
+    user = await db.get_user(target_id)
+    if not user:
+        await message.answer("❌ المستخدم غير مسجل في البوت بعد.")
+        return
+
+    new_t = await db.add_tickets(target_id, count)
+    await message.answer(
+        f"🎟 تم تحديث تذاكر المستخدم <code>{target_id}</code>.\n"
+        f"العدد الحالي: <b>{new_t}</b>",
         parse_mode="HTML",
     )
 
