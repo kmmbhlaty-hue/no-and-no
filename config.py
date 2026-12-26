@@ -1,0 +1,42 @@
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+@dataclass(frozen=True)
+class Config:
+    bot_token: str
+    ivasms_api_key: str
+    ivasms_base_url: str
+    admin_ids: tuple[int, ...]
+    default_number_price: float
+    otp_timeout_minutes: int
+    poll_interval_seconds: int
+    db_path: str
+
+
+def load_config() -> Config:
+    bot_token = os.getenv("BOT_TOKEN", "").strip()
+    ivasms_api_key = os.getenv("IVASMS_API_KEY", "").strip()
+    if not bot_token or bot_token == "your_telegram_bot_token_here":
+        raise RuntimeError("يرجى وضع BOT_TOKEN الصحيح في ملف .env")
+    if not ivasms_api_key or ivasms_api_key == "your_ivasms_api_key_here":
+        raise RuntimeError("يرجى وضع IVASMS_API_KEY الصحيح في ملف .env")
+
+    raw_admins = os.getenv("ADMIN_IDS", "")
+    admin_ids = tuple(
+        int(x.strip()) for x in raw_admins.split(",") if x.strip().isdigit()
+    )
+
+    return Config(
+        bot_token=bot_token,
+        ivasms_api_key=ivasms_api_key,
+        ivasms_base_url=os.getenv("IVASMS_BASE_URL", "https://www.ivasms.com/api/v1").rstrip("/"),
+        admin_ids=admin_ids,
+        default_number_price=float(os.getenv("DEFAULT_NUMBER_PRICE", "1.0")),
+        otp_timeout_minutes=int(os.getenv("OTP_TIMEOUT_MINUTES", "10")),
+        poll_interval_seconds=max(7, int(os.getenv("POLL_INTERVAL_SECONDS", "12"))),
+        db_path=os.getenv("DB_PATH", "bot_data.db"),
+    )
