@@ -98,6 +98,15 @@ def extract_otp(message: str) -> str | None:
     if dashed:
         return dashed.group(0)
 
+    # Context-aware Arabic/English OTP match (e.g. "code: 12345" or "الرمز 123456")
+    contextual = re.search(
+        r"(?:code|otp|pin|رمز|كود|تفعيل|تحقق)\s*(?:is|هو|:|-)?\s*(\d{4,8})\b",
+        message,
+        re.IGNORECASE,
+    )
+    if contextual:
+        return contextual.group(1)
+
     # Standard 4 to 8 digit codes
     digits = re.search(r"\b\d{4,8}\b", message)
     if digits:

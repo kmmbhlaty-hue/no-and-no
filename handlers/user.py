@@ -55,8 +55,9 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="💰 حسابي و VIP"), KeyboardButton(text="🎰 صندوق الحظ")],
             [KeyboardButton(text="🎁 الهدية اليومية"), KeyboardButton(text="👥 دعوة الأصدقاء")],
             [KeyboardButton(text="🎫 كود شحن"), KeyboardButton(text="💸 تحويل رصيد")],
-            [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="🏆 المتصدرين")],
-            [KeyboardButton(text="🔔 تنبيهات التوفر"), KeyboardButton(text="💳 شحن / دعم")],
+            [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="🧾 سجل المعاملات")],
+            [KeyboardButton(text="🏆 المتصدرين"), KeyboardButton(text="🔔 تنبيهات التوفر")],
+            [KeyboardButton(text="💳 شحن / دعم")],
         ],
         resize_keyboard=True,
     )
@@ -74,9 +75,10 @@ def build_services_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _format_range_button(item: dict[str, Any], price: float) -> str:
+def _format_range_button(item: dict[str, Any], default_price: float) -> str:
     rname = item["range_name"]
     count = item["available_count"]
+    price = float(item.get("price", default_price))
     flag = get_country_flag(rname)
     sr = item.get("success_rate")
     avg_sec = item.get("avg_sec")
@@ -133,9 +135,17 @@ def build_ranges_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def _order_keyboard_with_fav(order_id: int, range_name: str) -> InlineKeyboardMarkup:
+def _order_keyboard_with_fav(
+    order_id: int, range_name: str, service_code: str = "all"
+) -> InlineKeyboardMarkup:
     base = active_order_keyboard(order_id).inline_keyboard
-    base.append([InlineKeyboardButton(text="⭐ حفظ النطاق كمفضل", callback_data=f"fav:{_range_id(range_name)}")])
+    r_hash = _range_id(range_name)
+    base.append(
+        [
+            InlineKeyboardButton(text="⭐ حفظ كمفضل", callback_data=f"fav:{r_hash}"),
+            InlineKeyboardButton(text="📦 +2 رقم إضافي", callback_data=f"batch:{service_code}:{r_hash}:2"),
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=base)
 
 
@@ -179,6 +189,14 @@ async def _ensure_access(
     )
     if user.get("is_banned"):
         await message.answer("🚫 حسابك محظور من استخدام البوت.")
+        return None
+
+    if user["user_id"] not in config.admin_ids and await db.is_maintenance():
+        await message.answer(
+            "🛠 <b>البوت في وضع الصيانة المؤقتة للتحديث.</b>\n"
+            "يرجى المحاولة مرة أخرى بعد قليل.",
+            parse_mode="HTML",
+        )
         return None
 
     missing = await _get_missing_channels(bot, db, user["user_id"], config)
@@ -517,6 +535,29 @@ async def support_handler(
     )
 
 
+@router.message(F.text == "🧾 سجل المعاملات")
+async def show_transactions(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+
+    txs = await db.get_user_transactions(user["user_id"], limit=15)
+    if not txs:
+        await message.answer("🧾 لا توجد معاملات مالية مسجلة في حسابك بعد.")
+        return
+
+    lines = ["🧾 <b>آخر 15 معاملة مالية في حسابك:</b>\n"]
+    for tx in txs:
+        amt = float(tx["amount"])
+        sign = "+" if amt >= 0 else ""
+        icon = "🟢" if amt >= 0 else "🔴"
+        lines.append(f"{icon} <b>{sign}{amt:.2f}$</b> — {tx['description']}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @router.message(F.text == "📋 طلباتي")
 async def show_orders(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -678,7 +719,7 @@ async def quick_buy_handler(
         )
         return
 
-    price = await db.get_number_price()
+    price = await db.get_range_price(fav)
     if float(user["balance"]) < price:
         await message.answer(
             f"❌ رصيدك غير كافٍ للشراء السريع! المطلوب <b>{price:.2f}$</b> ورصيدك <b>{user['balance']:.2f}$</b>.",
@@ -861,14 +902,6 @@ async def pick_number(callback: CallbackQuery, db: Database, config: Config) -> 
         await callback.answer("غير مصرح لك.", show_alert=True)
         return
 
-    price = await db.get_number_price()
-    if float(user["balance"]) < price:
-        await callback.answer(
-            f"❌ رصيدك غير كافٍ! المطلوب {price:.2f}$ ورصيدك {user['balance']:.2f}$",
-            show_alert=True,
-        )
-        return
-
     _, service_code, target_hash = callback.data.split(":", 2)  # type: ignore[union-attr]
     service_label = SERVICES.get(service_code, "🌐 أي تطبيق")
 
@@ -876,6 +909,14 @@ async def pick_number(callback: CallbackQuery, db: Database, config: Config) -> 
     chosen_range = next((r["range_name"] for r in ranges if _range_id(r["range_name"]) == target_hash), None)
     if not chosen_range:
         await callback.answer("⚠️ هذا النطاق لم يعد متاحاً، حاول التحديث.", show_alert=True)
+        return
+
+    price = await db.get_range_price(chosen_range)
+    if float(user["balance"]) < price:
+        await callback.answer(
+            f"❌ رصيدك غير كافٍ! المطلوب {price:.2f}$ ورصيدك {user['balance']:.2f}$",
+            show_alert=True,
+        )
         return
 
     number_row = await db.pick_free_number(chosen_range)
@@ -895,11 +936,63 @@ async def pick_number(callback: CallbackQuery, db: Database, config: Config) -> 
     if callback.message:
         sent = await callback.message.answer(
             format_active_order_text(order),
-            reply_markup=_order_keyboard_with_fav(order["id"], chosen_range),
+            reply_markup=_order_keyboard_with_fav(order["id"], chosen_range, service_code),
             parse_mode="HTML",
         )
         await db.set_order_message(order["id"], sent.chat.id, sent.message_id)
     await callback.answer("✅ تم حجز الرقم")
+
+
+@router.callback_query(F.data.startswith("batch:"))
+async def batch_pick_numbers(callback: CallbackQuery, db: Database, config: Config) -> None:
+    if not callback.from_user:
+        return
+    user = await db.get_user(callback.from_user.id)
+    if not user or user.get("is_banned"):
+        await callback.answer("غير مصرح لك.", show_alert=True)
+        return
+
+    _, service_code, target_hash, count_str = callback.data.split(":", 3)  # type: ignore[union-attr]
+    count = min(5, max(1, int(count_str)))
+    service_label = SERVICES.get(service_code, "🌐 أي تطبيق")
+
+    ranges = await db.get_available_ranges()
+    chosen_range = next((r["range_name"] for r in ranges if _range_id(r["range_name"]) == target_hash), None)
+    if not chosen_range:
+        await callback.answer("⚠️ هذا النطاق لم يعد متاحاً.", show_alert=True)
+        return
+
+    price = await db.get_range_price(chosen_range)
+    needed = price * count
+    if float(user["balance"]) < needed:
+        await callback.answer(
+            f"❌ تحتاج رصيد {needed:.2f}$ على الأقل لطلب {count} أرقام.",
+            show_alert=True,
+        )
+        return
+
+    picked = await db.pick_multiple_free_numbers(chosen_range, count)
+    if not picked:
+        await callback.answer("⚠️ لا توجد أرقام متاحة كافية في هذا النطاق.", show_alert=True)
+        return
+
+    for num_row in picked:
+        order = await db.create_order(
+            user_id=user["user_id"],
+            number=num_row["number"],
+            range_name=chosen_range,
+            price=price,
+            timeout_minutes=config.otp_timeout_minutes,
+            service=service_label,
+        )
+        if callback.message:
+            sent = await callback.message.answer(
+                format_active_order_text(order),
+                reply_markup=_order_keyboard_with_fav(order["id"], chosen_range, service_code),
+                parse_mode="HTML",
+            )
+            await db.set_order_message(order["id"], sent.chat.id, sent.message_id)
+    await callback.answer(f"✅ تم حجز {len(picked)} أرقام!")
 
 
 @router.callback_query(F.data.startswith("swap:"))

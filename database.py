@@ -27,6 +27,14 @@ def get_vip_tier(completed_orders: int) -> tuple[str, float, int | None]:
     return "🥉 برونزي", 0.0, 5
 
 
+ACHIEVEMENTS: list[tuple[str, int, float, int, str]] = [
+    ("first_order", 1, 0.15, 0, "🎯 أول طلب ناجح"),
+    ("five_orders", 5, 0.50, 1, "🔥 محترف مبتدئ (5 طلبات)"),
+    ("fifteen_orders", 15, 1.50, 2, "🚀 خبير الأرقام (15 طلباً)"),
+    ("thirty_orders", 30, 3.00, 3, "👑 أسطورة البوت (30 طلباً)"),
+]
+
+
 class Database:
     def __init__(
         self,
@@ -127,6 +135,11 @@ class Database:
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS range_prices (
+                range_name TEXT PRIMARY KEY,
+                price REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS vouchers (
                 code TEXT PRIMARY KEY,
                 amount REAL NOT NULL,
@@ -147,6 +160,24 @@ class Database:
                 range_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (user_id, range_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                tx_type TEXT NOT NULL,
+                amount REAL NOT NULL,
+                description TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tx_user ON transactions(user_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS user_achievements (
+                user_id INTEGER NOT NULL,
+                ach_key TEXT NOT NULL,
+                unlocked_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, ach_key)
             );
             """
         )
@@ -171,6 +202,7 @@ class Database:
             "daily_bonus": str(self.default_daily_bonus),
             "required_channels": self.default_required_channels,
             "support_username": self.default_support_username,
+            "maintenance_mode": "0",
         }
         for k, v in defaults.items():
             await self.conn.execute(
@@ -178,7 +210,21 @@ class Database:
             )
         await self.conn.commit()
 
-    # ---------- Settings ----------
+    # ---------- Transactions ----------
+    async def log_tx(self, user_id: int, tx_type: str, amount: float, description: str) -> None:
+        await self.conn.execute(
+            "INSERT INTO transactions (user_id, tx_type, amount, description, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, tx_type, amount, description, utc_now_iso()),
+        )
+
+    async def get_user_transactions(self, user_id: int, limit: int = 15) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    # ---------- Settings & Custom Range Pricing ----------
     async def get_setting(self, key: str, default: str = "") -> str:
         async with self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
             row = await cur.fetchone()
@@ -192,11 +238,38 @@ class Database:
         )
         await self.conn.commit()
 
+    async def is_maintenance(self) -> bool:
+        return (await self.get_setting("maintenance_mode", "0")) == "1"
+
     async def get_number_price(self) -> float:
         return float(await self.get_setting("default_price", str(self.default_price)))
 
     async def set_number_price(self, price: float) -> None:
         await self.set_setting("default_price", str(price))
+
+    async def get_range_price(self, range_name: str) -> float:
+        async with self.conn.execute(
+            "SELECT price FROM range_prices WHERE range_name = ?", (range_name,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row:
+            return float(row["price"])
+        return await self.get_number_price()
+
+    async def set_range_price(self, range_name: str, price: float | None) -> None:
+        if price is None:
+            await self.conn.execute("DELETE FROM range_prices WHERE range_name = ?", (range_name,))
+        else:
+            await self.conn.execute(
+                "INSERT INTO range_prices(range_name, price) VALUES (?, ?) "
+                "ON CONFLICT(range_name) DO UPDATE SET price = excluded.price",
+                (range_name, price),
+            )
+        await self.conn.commit()
+
+    async def get_all_custom_prices(self) -> dict[str, float]:
+        async with self.conn.execute("SELECT range_name, price FROM range_prices") as cur:
+            return {str(r["range_name"]): float(r["price"]) for r in await cur.fetchall()}
 
     async def get_referral_reward(self) -> float:
         return float(await self.get_setting("referral_reward", str(self.default_referral_reward)))
@@ -256,6 +329,7 @@ class Database:
             "WHERE user_id = ?",
             (reward, referrer_id),
         )
+        await self.log_tx(referrer_id, "referral", reward, f"مكافأة إحالة المستخدم {user_id}")
         await self.conn.commit()
         return True
 
@@ -276,14 +350,16 @@ class Database:
             "UPDATE users SET balance = balance + ?, last_daily_bonus = ? WHERE user_id = ?",
             (amount, now_dt.isoformat(), user_id),
         )
+        await self.log_tx(user_id, "daily_bonus", amount, "الهدية اليومية")
         await self.conn.commit()
         return True, 0
 
-    async def add_balance(self, user_id: int, amount: float) -> float:
+    async def add_balance(self, user_id: int, amount: float, reason: str = "تعديل إداري") -> float:
         await self.conn.execute(
             "UPDATE users SET balance = MAX(0.0, balance + ?) WHERE user_id = ?",
             (amount, user_id),
         )
+        await self.log_tx(user_id, "admin", amount, reason)
         await self.conn.commit()
         user = await self.get_user(user_id)
         return float(user["balance"]) if user else 0.0
@@ -302,9 +378,11 @@ class Database:
             "UPDATE users SET tickets = tickets - 1, balance = balance + ? WHERE user_id = ? AND tickets >= 1",
             (prize, user_id),
         )
-        await self.conn.commit()
         if cur.rowcount == 0:
+            await self.conn.commit()
             return False, 0.0, 0
+        await self.log_tx(user_id, "mystery_box", prize, "جائزة صندوق الحظ")
+        await self.conn.commit()
         user = await self.get_user(user_id)
         return True, float(user["balance"]) if user else prize, int(user["tickets"]) if user else 0
 
@@ -336,6 +414,8 @@ class Database:
             "UPDATE users SET balance = balance + ? WHERE user_id = ?",
             (amount, to_id),
         )
+        await self.log_tx(from_id, "transfer_out", -amount, f"تحويل إلى {to_id}")
+        await self.log_tx(to_id, "transfer_in", amount, f"تحويل من {from_id}")
         await self.conn.commit()
         return True, "تم التحويل بنجاح."
 
@@ -415,6 +495,7 @@ class Database:
         await self.conn.execute(
             "UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id)
         )
+        await self.log_tx(user_id, "voucher", amount, f"شحن كود {code}")
         await self.conn.commit()
         return True, "✅ تم شحن الكود بنجاح!", amount
 
@@ -471,8 +552,14 @@ class Database:
         )
         await self.conn.commit()
 
+    async def reset_all_burn_guard(self) -> int:
+        cur = await self.conn.execute(
+            "UPDATE numbers_cache SET fail_streak = 0, cooldown_until = NULL WHERE fail_streak > 0 OR cooldown_until IS NOT NULL"
+        )
+        await self.conn.commit()
+        return cur.rowcount
+
     async def get_range_metrics(self) -> dict[str, dict[str, Any]]:
-        """Compute live success rate (%) and avg OTP speed (seconds) per range."""
         sql = """
             SELECT
                 range_name,
@@ -533,12 +620,15 @@ class Database:
             rows = [dict(r) for r in await cur.fetchall()]
 
         metrics = await self.get_range_metrics()
+        custom_prices = await self.get_all_custom_prices()
+        default_p = await self.get_number_price()
+
         for r in rows:
             m = metrics.get(r["range_name"], {})
             r["success_rate"] = m.get("success_rate")
             r["avg_sec"] = m.get("avg_sec")
+            r["price"] = custom_prices.get(r["range_name"], default_p)
 
-        # Sort highest success rate first (if known), then by available count
         rows.sort(
             key=lambda x: (
                 x["success_rate"] if x["success_rate"] is not None else -1,
@@ -588,6 +678,22 @@ class Database:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def pick_multiple_free_numbers(self, range_name: str, count: int) -> list[dict[str, Any]]:
+        now = utc_now_iso()
+        sql = """
+            SELECT n.*
+            FROM numbers_cache n
+            LEFT JOIN orders o
+                ON o.number = n.number AND o.status = 'active'
+            WHERE n.range_name = ?
+              AND o.id IS NULL
+              AND (n.cooldown_until IS NULL OR n.cooldown_until <= ?)
+            ORDER BY n.fail_streak ASC, RANDOM()
+            LIMIT ?
+        """
+        async with self.conn.execute(sql, (range_name, now, count)) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
     async def add_stock_alert(self, user_id: int, range_name: str) -> None:
         await self.conn.execute(
             "INSERT OR IGNORE INTO stock_alerts (user_id, range_name, created_at) VALUES (?, ?, ?)",
@@ -610,7 +716,7 @@ class Database:
             await self.conn.commit()
         return matches
 
-    # ---------- Orders ----------
+    # ---------- Orders & Achievements ----------
     async def create_order(
         self,
         user_id: int,
@@ -694,6 +800,31 @@ class Database:
             await self.mark_number_failed(order["number"])
         return cur.rowcount > 0
 
+    async def _check_unlock_achievements(self, user_id: int, completed_after: int) -> list[dict[str, Any]]:
+        unlocked: list[dict[str, Any]] = []
+        now = utc_now_iso()
+        for key, target, bonus_usd, bonus_tickets, title in ACHIEVEMENTS:
+            if completed_after < target:
+                continue
+            async with self.conn.execute(
+                "SELECT 1 FROM user_achievements WHERE user_id = ? AND ach_key = ?", (user_id, key)
+            ) as cur:
+                if await cur.fetchone():
+                    continue
+            await self.conn.execute(
+                "INSERT INTO user_achievements (user_id, ach_key, unlocked_at) VALUES (?, ?, ?)",
+                (user_id, key, now),
+            )
+            await self.conn.execute(
+                "UPDATE users SET balance = balance + ?, tickets = tickets + ? WHERE user_id = ?",
+                (bonus_usd, bonus_tickets, user_id),
+            )
+            await self.log_tx(user_id, "achievement", bonus_usd, f"إنجاز: {title}")
+            unlocked.append(
+                {"title": title, "bonus_usd": bonus_usd, "bonus_tickets": bonus_tickets}
+            )
+        return unlocked
+
     async def complete_order_and_charge(
         self,
         order_id: int,
@@ -705,7 +836,8 @@ class Database:
         if not order or order["status"] != "active":
             return None
 
-        user = await self.get_user(int(order["user_id"]))
+        uid = int(order["user_id"])
+        user = await self.get_user(uid)
         completed_before = int(user.get("completed_count", 0)) if user else 0
         tier_name, cashback_rate, _ = get_vip_tier(completed_before)
         price = float(order["price"])
@@ -732,8 +864,13 @@ class Database:
                 tickets = tickets + 1
             WHERE user_id = ?
             """,
-            (price, cashback, int(order["user_id"])),
+            (price, cashback, uid),
         )
+        await self.log_tx(uid, "order_charge", -price, f"طلب رقم #{order_id} ({order['range_name']})")
+        if cashback > 0:
+            await self.log_tx(uid, "cashback", cashback, f"كاش باك {tier_name} للطلب #{order_id}")
+
+        unlocked_achs = await self._check_unlock_achievements(uid, completed_before + 1)
         await self.conn.commit()
         await self.reset_number_streak(order["number"])
 
@@ -741,6 +878,7 @@ class Database:
         if updated:
             updated["cashback"] = cashback
             updated["vip_tier"] = tier_name
+            updated["achievements"] = unlocked_achs
         return updated
 
     async def expire_stale_orders(self) -> list[dict[str, Any]]:

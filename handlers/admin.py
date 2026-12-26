@@ -50,11 +50,14 @@ async def cmd_admin(message: Message, config: Config, db: Database) -> None:
         "• <code>/addbal USER_ID AMOUNT</code> — شحن/خصم رصيد\n"
         "• <code>/giveticket USER_ID COUNT</code> — منح تذاكر حظ\n"
         "• <code>/genkey AMOUNT USES</code> — إنشاء كود شحن/هدية\n"
-        "• <code>/setprice AMOUNT</code> — تغيير سعر الرقم\n"
+        "• <code>/setprice AMOUNT</code> — تغيير السعر الافتراضي\n"
+        "• <code>/setrangeprice RANGE PRICE</code> — سعر خاص لنطاق (أو <code>off</code>)\n"
         "• <code>/setref AMOUNT</code> — تغيير مكافأة الإحالة\n"
         "• <code>/setbonus AMOUNT</code> — تغيير الهدية اليومية (0 لإيقافها)\n"
         "• <code>/setchannels @ch1,@ch2</code> — قنوات الاشتراك الإجباري (أو <code>off</code>)\n"
         "• <code>/setsupport @username</code> — تعيين حساب الدعم\n"
+        "• <code>/maintenance on|off</code> — تفعيل/إيقاف وضع الصيانة\n"
+        "• <code>/resetburn</code> — تصفير حظر الأرقام المحروقة\n"
         "• <code>/ban USER_ID</code> / <code>/unban USER_ID</code> — حظر/فك حظر\n"
         "• <code>/broadcast النص</code> — إذاعة للجميع",
         reply_markup=admin_keyboard(),
@@ -236,6 +239,59 @@ async def cmd_set_price(message: Message, config: Config, db: Database) -> None:
 
     await db.set_number_price(price)
     await message.answer(f"✅ تم تعيين سعر الرقم الجديد إلى <b>{price:.2f}$</b>", parse_mode="HTML")
+
+
+@router.message(Command("setrangeprice"))
+async def cmd_set_range_price(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    parts = raw.rsplit(" ", 1)
+    if len(parts) != 2:
+        await message.answer(
+            "الاستخدام: <code>/setrangeprice MOZAMBIQUE 2950 2.5</code> أو <code>/setrangeprice MOZAMBIQUE 2950 off</code>",
+            parse_mode="HTML",
+        )
+        return
+    range_name, val_str = parts[0].strip(), parts[1].strip()
+    if val_str.lower() == "off":
+        await db.set_range_price(range_name, None)
+        await message.answer(f"✅ تم إلغاء السعر الخاص للنطاق <code>{range_name}</code>.", parse_mode="HTML")
+        return
+    try:
+        price = float(val_str)
+        if price < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ أدخل سعراً صحيحاً.")
+        return
+    await db.set_range_price(range_name, price)
+    await message.answer(
+        f"✅ تم تعيين سعر <code>{range_name}</code> إلى <b>{price:.2f}$</b>", parse_mode="HTML"
+    )
+
+
+@router.message(Command("maintenance"))
+async def cmd_maintenance(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    arg = (message.text or "").partition(" ")[2].strip().lower()
+    if arg not in ("on", "off"):
+        await message.answer("الاستخدام: <code>/maintenance on</code> أو <code>/maintenance off</code>", parse_mode="HTML")
+        return
+    await db.set_setting("maintenance_mode", "1" if arg == "on" else "0")
+    await message.answer(
+        "🛠 تم تفعيل <b>وضع الصيانة</b>." if arg == "on" else "✅ تم إيقاف <b>وضع الصيانة</b> وعاد البوت للعمل.",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("resetburn"))
+async def cmd_reset_burn(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    cleared = await db.reset_all_burn_guard()
+    await message.answer(f"✅ تم تصفير حظر الأرقام المحروقة لـ <b>{cleared}</b> رقم.", parse_mode="HTML")
 
 
 @router.message(Command("setref"))

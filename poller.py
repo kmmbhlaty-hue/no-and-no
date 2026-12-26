@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -171,11 +172,30 @@ async def poll_messages_loop(
                             order["status"] = "completed"
                             cashback = float(completed.get("cashback", 0.0))
                             vip_tier = completed.get("vip_tier", "🥉 برونزي")
+                            achs = completed.get("achievements", [])
                             otp_line = f"🔑 <b>الكود (اضغط للنسخ):</b> <code>{otp}</code>\n" if otp else ""
                             cb_line = (
                                 f"💎 <b>كاش باك ({vip_tier}):</b> +{cashback:.2f}$\n"
                                 if cashback > 0
                                 else ""
+                            )
+                            ach_lines = ""
+                            for a in achs:
+                                t_txt = f" + {a['bonus_tickets']} 🎟" if a["bonus_tickets"] else ""
+                                ach_lines += (
+                                    f"\n🏆 <b>إنجاز جديد: {a['title']}</b> "
+                                    f"(+{a['bonus_usd']:.2f}${t_txt})"
+                                )
+                            range_hash = hashlib.md5(order["range_name"].encode("utf-8")).hexdigest()[:12]
+                            repeat_kb = InlineKeyboardMarkup(
+                                inline_keyboard=[
+                                    [
+                                        InlineKeyboardButton(
+                                            text="🔁 رقم آخر من نفس النطاق",
+                                            callback_data=f"pick:all:{range_hash}",
+                                        )
+                                    ]
+                                ]
                             )
                             try:
                                 await bot.send_message(
@@ -190,7 +210,9 @@ async def poll_messages_loop(
                                         f"💰 تم خصم <b>{order['price']:.2f}$</b>\n"
                                         f"{cb_line}"
                                         f"🎟 حصلت على <b>+1 تذكرة حظ</b>!"
+                                        f"{ach_lines}"
                                     ),
+                                    reply_markup=repeat_kb,
                                     parse_mode="HTML",
                                 )
                             except Exception as e:
