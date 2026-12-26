@@ -29,17 +29,32 @@ def admin_keyboard() -> InlineKeyboardMarkup:
 
 
 @router.message(Command("admin"))
-async def cmd_admin(message: Message, config: Config) -> None:
+async def cmd_admin(message: Message, config: Config, db: Database) -> None:
     if not _is_admin(message.from_user.id if message.from_user else None, config):
         return
 
+    channels = await db.get_required_channels()
+    channels_txt = ", ".join(channels) if channels else "غير مفعّل"
+    support = await db.get_support_username() or "غير محدد"
+    price = await db.get_number_price()
+    ref_rew = await db.get_referral_reward()
+    bonus = await db.get_daily_bonus()
+
     await message.answer(
         "🛠 <b>لوحة تحكم الأدمن</b>\n\n"
-        "<b>أوامر سريعة:</b>\n"
-        "• <code>/addbal USER_ID AMOUNT</code> — إضافة أو خصم رصيد\n"
-        "• <code>/setprice AMOUNT</code> — تغيير سعر الرقم الافتراضي\n"
+        f"💲 سعر الرقم: <b>{price:.2f}$</b> | 👥 الإحالة: <b>{ref_rew:.2f}$</b> | 🎁 اليومية: <b>{bonus:.2f}$</b>\n"
+        f"📢 الاشتراك الإجباري: <code>{channels_txt}</code>\n"
+        f"📞 الدعم الفني: <code>{support}</code>\n\n"
+        "<b>الأوامر المتاحة:</b>\n"
+        "• <code>/addbal USER_ID AMOUNT</code> — شحن/خصم رصيد\n"
+        "• <code>/genkey AMOUNT USES</code> — إنشاء كود شحن/هدية\n"
+        "• <code>/setprice AMOUNT</code> — تغيير سعر الرقم\n"
+        "• <code>/setref AMOUNT</code> — تغيير مكافأة الإحالة\n"
+        "• <code>/setbonus AMOUNT</code> — تغيير الهدية اليومية (0 لإيقافها)\n"
+        "• <code>/setchannels @ch1,@ch2</code> — قنوات الاشتراك الإجباري (أو <code>off</code>)\n"
+        "• <code>/setsupport @username</code> — تعيين حساب الدعم\n"
         "• <code>/ban USER_ID</code> / <code>/unban USER_ID</code> — حظر/فك حظر\n"
-        "• <code>/broadcast النص</code> — إرسال رسالة لجميع المستخدمين",
+        "• <code>/broadcast النص</code> — إذاعة للجميع",
         reply_markup=admin_keyboard(),
         parse_mode="HTML",
     )
@@ -74,10 +89,11 @@ async def cb_bot_stats(callback: CallbackQuery, config: Config, db: Database) ->
         await callback.message.answer(
             "📊 <b>إحصائيات البوت:</b>\n\n"
             f"👥 عدد المستخدمين: <b>{stats['users']}</b>\n"
+            f"💰 إجمالي أرصدة المستخدمين: <b>{stats['total_balance']:.2f}$</b>\n"
             f"📱 الأرقام المخزنة: <b>{stats['numbers']}</b>\n"
             f"⏳ الطلبات النشطة: <b>{stats['active_orders']}</b>\n"
             f"✅ الطلبات المكتملة: <b>{stats['completed_orders']}</b>\n"
-            f"💲 سعر الرقم الحالي: <b>{price:.2f}</b>",
+            f"💲 سعر الرقم الحالي: <b>{price:.2f}$</b>",
             parse_mode="HTML",
         )
     await callback.answer()
@@ -137,7 +153,34 @@ async def cmd_add_balance(message: Message, config: Config, db: Database) -> Non
     new_bal = await db.add_balance(target_id, amount)
     await message.answer(
         f"✅ تم تحديث رصيد المستخدم <code>{target_id}</code>.\n"
-        f"💰 الرصيد الجديد: <b>{new_bal:.2f}</b>",
+        f"💰 الرصيد الجديد: <b>{new_bal:.2f}$</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("genkey"))
+async def cmd_genkey(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    parts = (message.text or "").split()
+    if len(parts) not in (2, 3):
+        await message.answer("الاستخدام: <code>/genkey AMOUNT [USES]</code>", parse_mode="HTML")
+        return
+    try:
+        amount = float(parts[1])
+        uses = int(parts[2]) if len(parts) == 3 else 1
+        if amount <= 0 or uses <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ أدخل قيمة وعدد استخدامات صحيح.")
+        return
+
+    code = await db.create_voucher(amount=amount, max_uses=uses)
+    await message.answer(
+        f"🎫 <b>تم إنشاء كود شحن جديد:</b>\n\n"
+        f"🔑 الكود: <code>{code}</code>\n"
+        f"💵 القيمة: <b>{amount:.2f}$</b>\n"
+        f"👥 عدد الاستخدامات: <b>{uses}</b>",
         parse_mode="HTML",
     )
 
@@ -159,7 +202,70 @@ async def cmd_set_price(message: Message, config: Config, db: Database) -> None:
         return
 
     await db.set_number_price(price)
-    await message.answer(f"✅ تم تعيين سعر الرقم الجديد إلى <b>{price:.2f}</b>", parse_mode="HTML")
+    await message.answer(f"✅ تم تعيين سعر الرقم الجديد إلى <b>{price:.2f}$</b>", parse_mode="HTML")
+
+
+@router.message(Command("setref"))
+async def cmd_set_ref(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2:
+        await message.answer("الاستخدام: <code>/setref 0.25</code>", parse_mode="HTML")
+        return
+    try:
+        val = float(parts[1])
+        if val < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ أدخل رقماً صحيحاً.")
+        return
+    await db.set_setting("referral_reward", str(val))
+    await message.answer(f"✅ تم تعيين مكافأة الإحالة إلى <b>{val:.2f}$</b>", parse_mode="HTML")
+
+
+@router.message(Command("setbonus"))
+async def cmd_set_bonus(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2:
+        await message.answer("الاستخدام: <code>/setbonus 0.10</code> (أو 0 لإيقافها)", parse_mode="HTML")
+        return
+    try:
+        val = float(parts[1])
+        if val < 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ أدخل رقماً صحيحاً.")
+        return
+    await db.set_setting("daily_bonus", str(val))
+    await message.answer(f"✅ تم تعيين الهدية اليومية إلى <b>{val:.2f}$</b>", parse_mode="HTML")
+
+
+@router.message(Command("setchannels"))
+async def cmd_set_channels(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    if not raw:
+        await message.answer("الاستخدام: <code>/setchannels @ch1,@ch2</code> أو <code>/setchannels off</code>", parse_mode="HTML")
+        return
+    val = "" if raw.lower() == "off" else raw
+    await db.set_setting("required_channels", val)
+    await message.answer(
+        "✅ تم إيقاف الاشتراك الإجباري." if not val else f"✅ تم تحديث قنوات الاشتراك الإجباري:\n<code>{val}</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("setsupport"))
+async def cmd_set_support(message: Message, config: Config, db: Database) -> None:
+    if not _is_admin(message.from_user.id if message.from_user else None, config):
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    await db.set_setting("support_username", "" if raw.lower() == "off" else raw)
+    await message.answer("✅ تم تحديث حساب الدعم الفني.", parse_mode="HTML")
 
 
 @router.message(Command("ban"))

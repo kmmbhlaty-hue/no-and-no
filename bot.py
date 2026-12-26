@@ -3,6 +3,7 @@ import logging
 import os
 
 from aiogram import Bot, Dispatcher
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 
 from config import load_config
@@ -34,13 +35,20 @@ async def start_health_server() -> web.AppRunner:
 
 async def main() -> None:
     config = load_config()
-    db = Database(config.db_path, default_price=config.default_number_price)
+    db = Database(
+        config.db_path,
+        default_price=config.default_number_price,
+        default_referral_reward=config.default_referral_reward,
+        default_daily_bonus=config.default_daily_bonus,
+        default_required_channels=config.default_required_channels,
+        default_support_username=config.default_support_username,
+    )
     await db.connect()
 
     client = IvasmsClient(api_key=config.ivasms_api_key, base_url=config.ivasms_base_url)
     bot = Bot(token=config.bot_token)
 
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
     dp["config"] = config
     dp["db"] = db
     dp["client"] = client

@@ -1,4 +1,6 @@
 import hashlib
+import secrets
+import string
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -15,9 +17,21 @@ def make_message_fingerprint(msg: dict[str, Any]) -> str:
 
 
 class Database:
-    def __init__(self, db_path: str, default_price: float = 1.0):
+    def __init__(
+        self,
+        db_path: str,
+        default_price: float = 1.0,
+        default_referral_reward: float = 0.25,
+        default_daily_bonus: float = 0.10,
+        default_required_channels: str = "",
+        default_support_username: str = "",
+    ):
         self.db_path = db_path
         self.default_price = default_price
+        self.default_referral_reward = default_referral_reward
+        self.default_daily_bonus = default_daily_bonus
+        self.default_required_channels = default_required_channels
+        self.default_support_username = default_support_username
         self._conn: aiosqlite.Connection | None = None
 
     async def connect(self) -> None:
@@ -36,6 +50,12 @@ class Database:
             raise RuntimeError("Database is not connected")
         return self._conn
 
+    async def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        async with self.conn.execute(f"PRAGMA table_info({table})") as cur:
+            cols = {row["name"] for row in await cur.fetchall()}
+        if column not in cols:
+            await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
     async def _create_tables(self) -> None:
         await self.conn.executescript(
             """
@@ -45,6 +65,9 @@ class Database:
                 full_name TEXT,
                 balance REAL NOT NULL DEFAULT 0.0,
                 is_banned INTEGER NOT NULL DEFAULT 0,
+                referred_by INTEGER,
+                referrals_count INTEGER NOT NULL DEFAULT 0,
+                last_daily_bonus TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -62,6 +85,7 @@ class Database:
                 user_id INTEGER NOT NULL,
                 number TEXT NOT NULL,
                 range_name TEXT NOT NULL,
+                service TEXT NOT NULL DEFAULT 'عام',
                 price REAL NOT NULL,
                 status TEXT NOT NULL DEFAULT 'active',
                 otp_code TEXT,
@@ -84,30 +108,84 @@ class Database:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS vouchers (
+                code TEXT PRIMARY KEY,
+                amount REAL NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS voucher_redemptions (
+                code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                redeemed_at TEXT NOT NULL,
+                PRIMARY KEY (code, user_id)
+            );
             """
         )
-        await self.conn.execute(
-            "INSERT OR IGNORE INTO settings(key, value) VALUES ('default_price', ?)",
-            (str(self.default_price),),
-        )
+        # Safe migrations for existing DBs
+        await self._ensure_column("users", "referred_by", "INTEGER")
+        await self._ensure_column("users", "referrals_count", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("users", "last_daily_bonus", "TEXT")
+        await self._ensure_column("orders", "service", "TEXT NOT NULL DEFAULT 'عام'")
+
+        defaults = {
+            "default_price": str(self.default_price),
+            "referral_reward": str(self.default_referral_reward),
+            "daily_bonus": str(self.default_daily_bonus),
+            "required_channels": self.default_required_channels,
+            "support_username": self.default_support_username,
+        }
+        for k, v in defaults.items():
+            await self.conn.execute(
+                "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (k, v)
+            )
         await self.conn.commit()
 
     # ---------- Settings ----------
-    async def get_number_price(self) -> float:
-        async with self.conn.execute("SELECT value FROM settings WHERE key = 'default_price'") as cur:
+    async def get_setting(self, key: str, default: str = "") -> str:
+        async with self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cur:
             row = await cur.fetchone()
-            return float(row["value"]) if row else self.default_price
+            return str(row["value"]) if row else default
 
-    async def set_number_price(self, price: float) -> None:
+    async def set_setting(self, key: str, value: str) -> None:
         await self.conn.execute(
-            "INSERT INTO settings(key, value) VALUES ('default_price', ?) "
+            "INSERT INTO settings(key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(price),),
+            (key, value),
         )
         await self.conn.commit()
 
-    # ---------- Users ----------
-    async def upsert_user(self, user_id: int, username: str | None, full_name: str) -> dict[str, Any]:
+    async def get_number_price(self) -> float:
+        return float(await self.get_setting("default_price", str(self.default_price)))
+
+    async def set_number_price(self, price: float) -> None:
+        await self.set_setting("default_price", str(price))
+
+    async def get_referral_reward(self) -> float:
+        return float(await self.get_setting("referral_reward", str(self.default_referral_reward)))
+
+    async def get_daily_bonus(self) -> float:
+        return float(await self.get_setting("daily_bonus", str(self.default_daily_bonus)))
+
+    async def get_required_channels(self) -> list[str]:
+        raw = await self.get_setting("required_channels", "")
+        return [c.strip() for c in raw.split(",") if c.strip()]
+
+    async def get_support_username(self) -> str:
+        return (await self.get_setting("support_username", "")).strip()
+
+    # ---------- Users & Referrals ----------
+    async def upsert_user(
+        self,
+        user_id: int,
+        username: str | None,
+        full_name: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update user. Returns (user_dict, is_new_user)."""
+        existing = await self.get_user(user_id)
         now = utc_now_iso()
         await self.conn.execute(
             """
@@ -120,12 +198,53 @@ class Database:
             (user_id, username or "", full_name, now),
         )
         await self.conn.commit()
-        return await self.get_user(user_id)  # type: ignore[return-value]
+        user = await self.get_user(user_id)
+        return user, existing is None  # type: ignore[return-value]
 
     async def get_user(self, user_id: int) -> dict[str, Any] | None:
         async with self.conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
+
+    async def apply_referral(self, user_id: int, referrer_id: int, reward: float) -> bool:
+        if user_id == referrer_id:
+            return False
+        user = await self.get_user(user_id)
+        referrer = await self.get_user(referrer_id)
+        if not user or not referrer or user.get("referred_by") is not None:
+            return False
+
+        await self.conn.execute(
+            "UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL",
+            (referrer_id, user_id),
+        )
+        await self.conn.execute(
+            "UPDATE users SET balance = balance + ?, referrals_count = referrals_count + 1 WHERE user_id = ?",
+            (reward, referrer_id),
+        )
+        await self.conn.commit()
+        return True
+
+    async def claim_daily_bonus(self, user_id: int, amount: float) -> tuple[bool, int]:
+        """Claim daily bonus if 24h passed. Returns (success, remaining_seconds)."""
+        user = await self.get_user(user_id)
+        if not user:
+            return False, 0
+
+        now_dt = datetime.now(timezone.utc)
+        last_raw = user.get("last_daily_bonus")
+        if last_raw:
+            last_dt = datetime.fromisoformat(last_raw)
+            next_dt = last_dt + timedelta(hours=24)
+            if now_dt < next_dt:
+                return False, int((next_dt - now_dt).total_seconds())
+
+        await self.conn.execute(
+            "UPDATE users SET balance = balance + ?, last_daily_bonus = ? WHERE user_id = ?",
+            (amount, now_dt.isoformat(), user_id),
+        )
+        await self.conn.commit()
+        return True, 0
 
     async def add_balance(self, user_id: int, amount: float) -> float:
         await self.conn.execute(
@@ -135,6 +254,30 @@ class Database:
         await self.conn.commit()
         user = await self.get_user(user_id)
         return float(user["balance"]) if user else 0.0
+
+    async def transfer_balance(self, from_id: int, to_id: int, amount: float) -> tuple[bool, str]:
+        if from_id == to_id:
+            return False, "لا يمكنك التحويل لنفسك."
+        if amount <= 0:
+            return False, "يجب أن يكون المبلغ أكبر من صفر."
+
+        sender = await self.get_user(from_id)
+        receiver = await self.get_user(to_id)
+        if not sender or float(sender["balance"]) < amount:
+            return False, "رصيدك غير كافٍ لإتمام التحويل."
+        if not receiver:
+            return False, "المستخدم المستلم غير مسجل في البوت."
+
+        await self.conn.execute(
+            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+            (amount, from_id, amount),
+        )
+        await self.conn.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+            (amount, to_id),
+        )
+        await self.conn.commit()
+        return True, "تم التحويل بنجاح."
 
     async def set_banned(self, user_id: int, banned: bool) -> bool:
         cur = await self.conn.execute(
@@ -149,8 +292,8 @@ class Database:
             rows = await cur.fetchall()
             return [int(r["user_id"]) for r in rows]
 
-    async def get_bot_stats(self) -> dict[str, int]:
-        stats: dict[str, int] = {}
+    async def get_bot_stats(self) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
         queries = {
             "users": "SELECT COUNT(*) AS c FROM users",
             "numbers": "SELECT COUNT(*) AS c FROM numbers_cache",
@@ -161,7 +304,50 @@ class Database:
             async with self.conn.execute(sql) as cur:
                 row = await cur.fetchone()
                 stats[key] = int(row["c"]) if row else 0
+        async with self.conn.execute("SELECT COALESCE(SUM(balance), 0) AS s FROM users") as cur:
+            row = await cur.fetchone()
+            stats["total_balance"] = float(row["s"]) if row else 0.0
         return stats
+
+    # ---------- Vouchers / Gift Codes ----------
+    async def create_voucher(self, amount: float, max_uses: int = 1, prefix: str = "GIFT") -> str:
+        rand_part = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
+        code = f"{prefix}-{rand_part}"
+        await self.conn.execute(
+            "INSERT INTO vouchers (code, amount, max_uses, used_count, created_at) VALUES (?, ?, ?, 0, ?)",
+            (code, amount, max_uses, utc_now_iso()),
+        )
+        await self.conn.commit()
+        return code
+
+    async def redeem_voucher(self, user_id: int, code: str) -> tuple[bool, str, float]:
+        code = code.strip().upper()
+        async with self.conn.execute("SELECT * FROM vouchers WHERE code = ?", (code,)) as cur:
+            v = await cur.fetchone()
+        if not v:
+            return False, "❌ كود الهدية غير صحيح.", 0.0
+        if int(v["used_count"]) >= int(v["max_uses"]):
+            return False, "⚠️ تم استهلاك هذا الكود بالكامل.", 0.0
+
+        async with self.conn.execute(
+            "SELECT 1 FROM voucher_redemptions WHERE code = ? AND user_id = ?", (code, user_id)
+        ) as cur:
+            if await cur.fetchone():
+                return False, "⚠️ لقد استخدمت هذا الكود من قبل.", 0.0
+
+        amount = float(v["amount"])
+        await self.conn.execute(
+            "INSERT INTO voucher_redemptions (code, user_id, redeemed_at) VALUES (?, ?, ?)",
+            (code, user_id, utc_now_iso()),
+        )
+        await self.conn.execute(
+            "UPDATE vouchers SET used_count = used_count + 1 WHERE code = ?", (code,)
+        )
+        await self.conn.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id)
+        )
+        await self.conn.commit()
+        return True, "✅ تم شحن الكود بنجاح!", amount
 
     # ---------- Numbers Cache ----------
     async def replace_numbers_cache(self, items: list[dict[str, Any]]) -> int:
@@ -190,31 +376,61 @@ class Database:
         await self.conn.commit()
         return len(rows)
 
-    async def get_available_ranges(self) -> list[dict[str, Any]]:
-        sql = """
-            SELECT n.range_name, COUNT(*) AS available_count
-            FROM numbers_cache n
-            LEFT JOIN orders o
-                ON o.number = n.number AND o.status = 'active'
-            WHERE o.id IS NULL
-            GROUP BY n.range_name
-            ORDER BY available_count DESC, n.range_name ASC
-        """
-        async with self.conn.execute(sql) as cur:
+    async def get_available_ranges(self, query: str | None = None) -> list[dict[str, Any]]:
+        if query:
+            sql = """
+                SELECT n.range_name, COUNT(*) AS available_count
+                FROM numbers_cache n
+                LEFT JOIN orders o
+                    ON o.number = n.number AND o.status = 'active'
+                WHERE o.id IS NULL AND LOWER(n.range_name) LIKE ?
+                GROUP BY n.range_name
+                ORDER BY available_count DESC, n.range_name ASC
+            """
+            params: tuple[Any, ...] = (f"%{query.strip().lower()}%",)
+        else:
+            sql = """
+                SELECT n.range_name, COUNT(*) AS available_count
+                FROM numbers_cache n
+                LEFT JOIN orders o
+                    ON o.number = n.number AND o.status = 'active'
+                WHERE o.id IS NULL
+                GROUP BY n.range_name
+                ORDER BY available_count DESC, n.range_name ASC
+            """
+            params = ()
+
+        async with self.conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
             return [dict(r) for r in rows]
 
-    async def pick_free_number(self, range_name: str) -> dict[str, Any] | None:
-        sql = """
-            SELECT n.*
-            FROM numbers_cache n
-            LEFT JOIN orders o
-                ON o.number = n.number AND o.status = 'active'
-            WHERE n.range_name = ? AND o.id IS NULL
-            ORDER BY RANDOM()
-            LIMIT 1
-        """
-        async with self.conn.execute(sql, (range_name,)) as cur:
+    async def pick_free_number(
+        self, range_name: str, exclude_number: str | None = None
+    ) -> dict[str, Any] | None:
+        if exclude_number:
+            sql = """
+                SELECT n.*
+                FROM numbers_cache n
+                LEFT JOIN orders o
+                    ON o.number = n.number AND o.status = 'active'
+                WHERE n.range_name = ? AND n.number != ? AND o.id IS NULL
+                ORDER BY RANDOM()
+                LIMIT 1
+            """
+            params: tuple[Any, ...] = (range_name, exclude_number)
+        else:
+            sql = """
+                SELECT n.*
+                FROM numbers_cache n
+                LEFT JOIN orders o
+                    ON o.number = n.number AND o.status = 'active'
+                WHERE n.range_name = ? AND o.id IS NULL
+                ORDER BY RANDOM()
+                LIMIT 1
+            """
+            params = (range_name,)
+
+        async with self.conn.execute(sql, params) as cur:
             row = await cur.fetchone()
             return dict(row) if row else None
 
@@ -226,18 +442,44 @@ class Database:
         range_name: str,
         price: float,
         timeout_minutes: int,
+        service: str = "عام",
     ) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc)
         expires_dt = now_dt + timedelta(minutes=timeout_minutes)
         cur = await self.conn.execute(
             """
-            INSERT INTO orders (user_id, number, range_name, price, status, created_at, expires_at)
-            VALUES (?, ?, ?, ?, 'active', ?, ?)
+            INSERT INTO orders (user_id, number, range_name, service, price, status, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
             """,
-            (user_id, number, range_name, price, now_dt.isoformat(), expires_dt.isoformat()),
+            (user_id, number, range_name, service, price, now_dt.isoformat(), expires_dt.isoformat()),
         )
         await self.conn.commit()
         return await self.get_order(cur.lastrowid)  # type: ignore[arg-type, return-value]
+
+    async def swap_order_number(
+        self,
+        order_id: int,
+        user_id: int,
+        timeout_minutes: int,
+    ) -> tuple[dict[str, Any] | None, str]:
+        old = await self.get_order(order_id)
+        if not old or int(old["user_id"]) != user_id or old["status"] != "active":
+            return None, "الطلب غير نشط أو تم استلام الكود بالفعل."
+
+        new_num = await self.pick_free_number(old["range_name"], exclude_number=old["number"])
+        if not new_num:
+            return None, "لا يوجد رقم آخر متاح في هذا النطاق حالياً."
+
+        await self.cancel_order(order_id, user_id)
+        new_order = await self.create_order(
+            user_id=user_id,
+            number=new_num["number"],
+            range_name=old["range_name"],
+            price=float(old["price"]),
+            timeout_minutes=timeout_minutes,
+            service=old.get("service", "عام"),
+        )
+        return new_order, ""
 
     async def get_order(self, order_id: int) -> dict[str, Any] | None:
         async with self.conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)) as cur:

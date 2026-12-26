@@ -1,5 +1,87 @@
 import re
 
+COUNTRY_FLAGS: dict[str, str] = {
+    "EGYPT": "🇪🇬",
+    "SAUDI": "🇸🇦",
+    "UAE": "🇦🇪",
+    "EMIRATES": "🇦🇪",
+    "MOROCCO": "🇲🇦",
+    "ALGERIA": "🇩🇿",
+    "TUNISIA": "🇹🇳",
+    "LIBYA": "🇱🇾",
+    "IRAQ": "🇮🇶",
+    "JORDAN": "🇯🇴",
+    "LEBANON": "🇱🇧",
+    "SYRIA": "🇸🇾",
+    "YEMEN": "🇾🇪",
+    "PALESTINE": "🇵🇸",
+    "SUDAN": "🇸🇩",
+    "KUWAIT": "🇰🇼",
+    "QATAR": "🇶🇦",
+    "OMAN": "🇴🇲",
+    "BAHRAIN": "🇧🇭",
+    "MOZAMBIQUE": "🇲🇿",
+    "USA": "🇺🇸",
+    "UNITED STATES": "🇺🇸",
+    "AMERICA": "🇺🇸",
+    "CANADA": "🇨🇦",
+    "UK": "🇬🇧",
+    "UNITED KINGDOM": "🇬🇧",
+    "BRITAIN": "🇬🇧",
+    "ENGLAND": "🇬🇧",
+    "FRANCE": "🇫🇷",
+    "GERMANY": "🇩🇪",
+    "ITALY": "🇮🇹",
+    "SPAIN": "🇪🇸",
+    "NETHERLANDS": "🇳🇱",
+    "POLAND": "🇵🇱",
+    "PORTUGAL": "🇵🇹",
+    "ROMANIA": "🇷🇴",
+    "RUSSIA": "🇷🇺",
+    "UKRAINE": "🇺🇦",
+    "TURKEY": "🇹🇷",
+    "INDIA": "🇮🇳",
+    "INDONESIA": "🇮🇩",
+    "PAKISTAN": "🇵🇰",
+    "BANGLADESH": "🇧🇩",
+    "VIETNAM": "🇻🇳",
+    "PHILIPPINES": "🇵🇭",
+    "MALAYSIA": "🇲🇾",
+    "THAILAND": "🇹🇭",
+    "CHINA": "🇨🇳",
+    "JAPAN": "🇯🇵",
+    "KOREA": "🇰🇷",
+    "BRAZIL": "🇧🇷",
+    "MEXICO": "🇲🇽",
+    "ARGENTINA": "🇦🇷",
+    "COLOMBIA": "🇨🇴",
+    "CHILE": "🇨🇱",
+    "PERU": "🇵🇪",
+    "NIGERIA": "🇳🇬",
+    "KENYA": "🇰🇪",
+    "GHANA": "🇬🇭",
+    "ETHIOPIA": "🇪🇹",
+    "TANZANIA": "🇹🇿",
+    "SOUTH AFRICA": "🇿🇦",
+    "IVORY": "🇨🇮",
+    "COTE": "🇨🇮",
+    "CAMEROON": "🇨🇲",
+    "SENEGAL": "🇸🇳",
+    "ANGOLA": "🇦🇴",
+    "MADAGASCAR": "🇲🇬",
+    "ZAMBIA": "🇿🇲",
+    "ZIMBABWE": "🇿🇼",
+    "AUSTRALIA": "🇦🇺",
+}
+
+
+def get_country_flag(range_name: str) -> str:
+    upper = (range_name or "").upper()
+    for key, flag in COUNTRY_FLAGS.items():
+        if key in upper:
+            return flag
+    return "🌍"
+
 
 def extract_otp(message: str) -> str | None:
     """Extract common OTP formats like G-482915, 123-456, or 4-8 digit codes."""

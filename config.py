@@ -15,6 +15,10 @@ class Config:
     otp_timeout_minutes: int
     poll_interval_seconds: int
     db_path: str
+    default_referral_reward: float
+    default_daily_bonus: float
+    default_required_channels: str
+    default_support_username: str
 
 
 def load_config() -> Config:
@@ -39,4 +43,8 @@ def load_config() -> Config:
         otp_timeout_minutes=int(os.getenv("OTP_TIMEOUT_MINUTES", "10")),
         poll_interval_seconds=max(7, int(os.getenv("POLL_INTERVAL_SECONDS", "12"))),
         db_path=os.getenv("DB_PATH", "bot_data.db"),
+        default_referral_reward=float(os.getenv("REFERRAL_REWARD", "0.25")),
+        default_daily_bonus=float(os.getenv("DAILY_BONUS", "0.10")),
+        default_required_channels=os.getenv("REQUIRED_CHANNELS", "").strip(),
+        default_support_username=os.getenv("SUPPORT_USERNAME", "").strip(),
     )
