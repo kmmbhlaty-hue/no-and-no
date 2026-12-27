@@ -36,6 +36,14 @@ def load_config() -> Config:
         int(x.strip()) for x in raw_admins.split(",") if x.strip().isdigit()
     )
 
+    env_db_path = os.getenv("DB_PATH", "").strip()
+    if env_db_path:
+        db_path = env_db_path
+    elif os.path.isdir("/app/data"):
+        db_path = "/app/data/bot_data.db"
+    else:
+        db_path = "bot_data.db"
+
     return Config(
         bot_token=bot_token,
         ivasms_api_key=ivasms_api_key,
@@ -44,7 +52,7 @@ def load_config() -> Config:
         default_number_price=float(os.getenv("DEFAULT_NUMBER_PRICE", "1.0")),
         otp_timeout_minutes=int(os.getenv("OTP_TIMEOUT_MINUTES", "10")),
         poll_interval_seconds=max(7, int(os.getenv("POLL_INTERVAL_SECONDS", "12"))),
-        db_path=os.getenv("DB_PATH", "bot_data.db"),
+        db_path=db_path,
         default_referral_reward=float(os.getenv("REFERRAL_REWARD", "0.25")),
         default_daily_bonus=float(os.getenv("DAILY_BONUS", "0.10")),
         default_required_channels=os.getenv("REQUIRED_CHANNELS", "@hhhhhhhhhhhhhxd").strip(),

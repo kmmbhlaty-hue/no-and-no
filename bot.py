@@ -4,7 +4,7 @@ import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, FSInputFile
 from aiohttp import web
 
 from config import load_config
@@ -100,6 +100,17 @@ async def main() -> None:
         await health_runner.cleanup()
         await client.close()
         await db.close()
+        # Send automatic DB backup on shutdown/redeploy so data is never lost
+        if os.path.exists(config.db_path) and config.admin_ids:
+            try:
+                await bot.send_document(
+                    chat_id=config.admin_ids[0],
+                    document=FSInputFile(config.db_path, filename="bot_data_backup.db"),
+                    caption="💾 <b>نسخة احتياطية تلقائية قبل إعادة التشغيل (#BACKUP)</b>\nلاستعادتها رد عليها بـ <code>/restoredb</code>",
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.warning("Failed sending shutdown backup: %s", e)
         await bot.session.close()
 
 

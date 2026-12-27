@@ -9,7 +9,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config import Config
 from database import Database
@@ -67,7 +67,10 @@ def admin_keyboard(maint_on: bool = False) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📢 قنوات الإشعارات", callback_data="adm:channels"),
                 InlineKeyboardButton(text="👮 إدارة الأدمنية", callback_data="adm:admins"),
             ],
-            [InlineKeyboardButton(text=maint_label, callback_data="adm:toggle_maint")],
+            [
+                InlineKeyboardButton(text="💾 نسخة احتياطية", callback_data="adm:backup"),
+                InlineKeyboardButton(text=maint_label, callback_data="adm:toggle_maint"),
+            ],
         ]
     )
 
@@ -149,6 +152,62 @@ async def cb_reset_burn(callback: CallbackQuery, config: Config, db: Database) -
         return
     cleared = await db.reset_all_burn_guard()
     await callback.answer(f"✅ تم تصفير الحظر لـ {cleared} رقم.", show_alert=True)
+
+
+@router.callback_query(F.data == "adm:backup")
+async def cb_backup_db(callback: CallbackQuery, config: Config, db: Database) -> None:
+    if not await db.is_admin(callback.from_user.id, config.admin_ids):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+    await db.conn.commit()
+    if callback.message:
+        await callback.message.answer_document(
+            FSInputFile(config.db_path, filename="bot_data_backup.db"),
+            caption="💾 <b>نسخة احتياطية لقاعدة البيانات (#BACKUP)</b>\nلاستعادتها في أي وقت، رد على هذا الملف بالأمر: <code>/restoredb</code>",
+            parse_mode="HTML",
+        )
+    await callback.answer("تم إرسال النسخة الاحتياطية ✅")
+
+
+@router.message(Command("backup"))
+async def cmd_backup_db(message: Message, config: Config, db: Database) -> None:
+    if not await db.is_admin(message.from_user.id if message.from_user else None, config.admin_ids):
+        return
+    await db.conn.commit()
+    await message.answer_document(
+        FSInputFile(config.db_path, filename="bot_data_backup.db"),
+        caption="💾 <b>نسخة احتياطية لقاعدة البيانات (#BACKUP)</b>\nلاستعادتها رد على الملف بـ <code>/restoredb</code>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("restoredb"))
+async def cmd_restore_db(message: Message, config: Config, db: Database, bot: Bot) -> None:
+    if not await db.is_admin(message.from_user.id if message.from_user else None, config.admin_ids):
+        return
+    rep = message.reply_to_message
+    if not rep or not rep.document:
+        await message.answer("❌ يرجى الرد (Reply) على ملف النسخة الاحتياطية <code>.db</code> بالأمر <code>/restoredb</code>.", parse_mode="HTML")
+        return
+
+    file_info = await bot.get_file(rep.document.file_id)
+    buf = io.BytesIO()
+    await bot.download_file(file_info.file_path, buf)  # type: ignore[arg-type]
+    raw = buf.getvalue()
+    if not raw.startswith(b"SQLite format 3"):
+        await message.answer("❌ الملف المرفق ليس قاعدة بيانات SQLite صالحة.")
+        return
+
+    await db.close()
+    with open(config.db_path, "wb") as f:
+        f.write(raw)
+    await db.connect()
+    stats = await db.get_bot_stats()
+    await message.answer(
+        f"✅ <b>تمت استعادة قاعدة البيانات بنجاح!</b>\n"
+        f"👥 المستخدمين: <b>{stats['users']}</b> | 💰 الأرصدة: <b>{stats['total_balance']:.2f}$</b> | 📱 الأرقام: <b>{stats['numbers']}</b>",
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "adm:toggle_maint")
