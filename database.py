@@ -438,7 +438,7 @@ class Database:
             """
             SELECT
                 COUNT(*) AS total_orders,
-                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_orders,
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_orders,
                 COALESCE(SUM(CASE WHEN status = 'completed' THEN price ELSE 0 END), 0.0) AS total_spent
             FROM orders WHERE user_id = ?
             """,
@@ -451,13 +451,13 @@ class Database:
         ) as cur:
             cb_row = await cur.fetchone()
 
-        total = int(row["total_orders"]) if row else 0
-        comp = int(row["completed_orders"]) if row else 0
+        total = int((row["total_orders"] or 0)) if row else 0
+        comp = int((row["completed_orders"] or 0)) if row else 0
         return {
             "total_orders": total,
             "completed_orders": comp,
-            "total_spent": float(row["total_spent"]) if row else 0.0,
-            "total_cashback": float(cb_row["cb"]) if cb_row else 0.0,
+            "total_spent": float((row["total_spent"] or 0.0)) if row else 0.0,
+            "total_cashback": float((cb_row["cb"] or 0.0)) if cb_row else 0.0,
         }
 
     async def add_balance(self, user_id: int, amount: float, reason: str = "تعديل إداري") -> float:
