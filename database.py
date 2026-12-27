@@ -706,6 +706,32 @@ class Database:
         await self.conn.commit()
         return len(rows)
 
+    async def add_bulk_numbers(self, items: list[dict[str, Any]], is_custom: int = 1) -> int:
+        now = utc_now_iso()
+        rows = [
+            (
+                str(it["number"]).strip(),
+                str(it["range_name"]).strip(),
+                float(it.get("rate") or 0.0),
+                "USD",
+                now,
+                is_custom,
+                now,
+            )
+            for it in items
+            if it.get("number") and it.get("range_name")
+        ]
+        await self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO numbers_cache
+                (number, range_name, rate, currency, assigned_at, is_custom, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        await self.conn.commit()
+        return len(rows)
+
     async def get_custom_ranges(self) -> list[dict[str, Any]]:
         async with self.conn.execute(
             "SELECT range_name, COUNT(*) AS cnt FROM numbers_cache WHERE is_custom = 1 GROUP BY range_name"

@@ -1,6 +1,9 @@
 import asyncio
+import csv
 import io
 from datetime import datetime, timedelta, timezone
+
+from openpyxl import load_workbook
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -38,7 +41,7 @@ def admin_keyboard(maint_on: bool = False) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🔄 مزامنة iVASMS", callback_data="adm:sync"),
-                InlineKeyboardButton(text="📥 رفع كومبو .txt", callback_data="adm:combo_add"),
+                InlineKeyboardButton(text="📥 رفع ملف أرقام", callback_data="adm:combo_add"),
             ],
             [
                 InlineKeyboardButton(text="🗑️ حذف كومبو", callback_data="adm:combo_del"),
@@ -162,7 +165,76 @@ async def cb_toggle_maint(callback: CallbackQuery, config: Config, db: Database)
     await callback.answer("تم تحديث وضع الصيانة ✅")
 
 
-# ---------- Custom Combo (.txt) Upload & Delete ----------
+# ---------- Custom Combo (.xlsx / .csv / .txt) Upload & Delete ----------
+def _parse_spreadsheet_bytes(filename: str, raw_bytes: bytes) -> list[dict]:
+    items: list[dict] = []
+    lower = filename.lower()
+
+    def _clean_rate(val) -> float:
+        if val is None:
+            return 0.0
+        s = str(val).replace("$", "").strip()
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+
+    def _clean_num(val) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return str(val).strip()
+
+    if lower.endswith(".xlsx"):
+        wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        range_idx, num_idx, rate_idx = 0, 1, 2
+        for row in rows_iter:
+            if not row:
+                continue
+            cells = [str(c).strip() if c is not None else "" for c in row]
+            lowered = [c.lower() for c in cells]
+            # Detect header row (e.g. Range | Number | A2P | P2P)
+            if "range" in lowered and "number" in lowered:
+                range_idx = lowered.index("range")
+                num_idx = lowered.index("number")
+                rate_idx = lowered.index("a2p") if "a2p" in lowered else 2
+                continue
+            if len(row) <= max(range_idx, num_idx):
+                continue
+            rname = str(row[range_idx] or "").strip()
+            num = _clean_num(row[num_idx])
+            if not rname or not num or "ivas" in rname.lower() or not any(ch.isdigit() for ch in num):
+                continue
+            rate = _clean_rate(row[rate_idx]) if len(row) > rate_idx else 0.0
+            items.append({"range_name": rname, "number": num, "rate": rate})
+        wb.close()
+    elif lower.endswith(".csv"):
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        reader = csv.reader(io.StringIO(text))
+        range_idx, num_idx, rate_idx = 0, 1, 2
+        for row in reader:
+            if not row:
+                continue
+            lowered = [c.strip().lower() for c in row]
+            if "range" in lowered and "number" in lowered:
+                range_idx = lowered.index("range")
+                num_idx = lowered.index("number")
+                rate_idx = lowered.index("a2p") if "a2p" in lowered else 2
+                continue
+            if len(row) <= max(range_idx, num_idx):
+                continue
+            rname = row[range_idx].strip()
+            num = _clean_num(row[num_idx])
+            if not rname or not num or "ivas" in rname.lower() or not any(ch.isdigit() for ch in num):
+                continue
+            rate = _clean_rate(row[rate_idx]) if len(row) > rate_idx else 0.0
+            items.append({"range_name": rname, "number": num, "rate": rate})
+    return items
+
+
 @router.callback_query(F.data == "adm:combo_add")
 async def cb_combo_add(callback: CallbackQuery, config: Config, db: Database, state: FSMContext) -> None:
     if not await db.is_admin(callback.from_user.id, config.admin_ids):
@@ -171,19 +243,44 @@ async def cb_combo_add(callback: CallbackQuery, config: Config, db: Database, st
     await state.set_state(AdminStates.waiting_combo_range)
     if callback.message:
         await callback.message.answer(
-            "📥 <b>إضافة كومبو أرقام مخصص</b>\n\n"
-            "أرسل الآن <b>اسم الدولة / النطاق</b> بالإنجليزية (مثال: <code>EGYPT VIP</code>) أو <code>إلغاء</code>:",
+            "📥 <b>رفع ملف أرقام</b>\n\n"
+            "• أرسل ملف <b>Excel (.xlsx)</b> أو <b>CSV</b> من iVASMS مباشرة (هيقرأ كل النطاقات والأرقام تلقائياً).\n"
+            "• أو اكتب <b>اسم النطاق</b> أولاً لرفع ملف <code>.txt</code>.\n"
+            "• أو اكتب <code>إلغاء</code> للرجوع.",
             parse_mode="HTML",
         )
     await callback.answer()
 
 
 @router.message(AdminStates.waiting_combo_range)
-async def msg_combo_range(message: Message, state: FSMContext) -> None:
+async def msg_combo_range(message: Message, bot: Bot, db: Database, state: FSMContext) -> None:
+    if message.document:
+        fname = (message.document.file_name or "").lower()
+        if fname.endswith((".xlsx", ".csv")):
+            file_info = await bot.get_file(message.document.file_id)
+            buf = io.BytesIO()
+            await bot.download_file(file_info.file_path, buf)  # type: ignore[arg-type]
+            items = _parse_spreadsheet_bytes(fname, buf.getvalue())
+            if not items:
+                await message.answer("❌ لم يتم العثور على أرقام صالحة في الملف.")
+                return
+            added = await db.add_bulk_numbers(items, is_custom=1)
+            await state.clear()
+            await dispatch_stock_alerts(bot, db)
+            ranges_count = len({it["range_name"] for it in items})
+            await message.answer(
+                f"✅ تم استيراد <b>{added}</b> رقم عبر <b>{ranges_count}</b> نطاق من ملف <code>{message.document.file_name}</code> بنجاح!",
+                parse_mode="HTML",
+            )
+            return
+
     text = (message.text or "").strip()
     if text in ("إلغاء", "الغاء", "/cancel"):
         await state.clear()
         await message.answer("تم الإلغاء.")
+        return
+    if not text:
+        await message.answer("❌ أرسل ملف <code>.xlsx</code> / <code>.csv</code> أو اكتب اسم النطاق لملف <code>.txt</code>.", parse_mode="HTML")
         return
     await state.update_data(combo_range=text)
     await state.set_state(AdminStates.waiting_combo_file)
