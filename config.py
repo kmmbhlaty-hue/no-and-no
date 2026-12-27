@@ -18,7 +18,9 @@ class Config:
     default_referral_reward: float
     default_daily_bonus: float
     default_required_channels: str
+    default_activations_channel: str
     default_support_username: str
+    developer_name: str
 
 
 def load_config() -> Config:
@@ -45,6 +47,8 @@ def load_config() -> Config:
         db_path=os.getenv("DB_PATH", "bot_data.db"),
         default_referral_reward=float(os.getenv("REFERRAL_REWARD", "0.25")),
         default_daily_bonus=float(os.getenv("DAILY_BONUS", "0.10")),
-        default_required_channels=os.getenv("REQUIRED_CHANNELS", "").strip(),
+        default_required_channels=os.getenv("REQUIRED_CHANNELS", "@hhhhhhhhhhhhhxd").strip(),
+        default_activations_channel=os.getenv("ACTIVATIONS_CHANNEL", "@hhhhhhhhhhhhhxd").strip(),
         default_support_username=os.getenv("SUPPORT_USERNAME", "").strip(),
+        developer_name="no and no",
     )

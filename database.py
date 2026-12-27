@@ -42,7 +42,8 @@ class Database:
         default_price: float = 1.0,
         default_referral_reward: float = 0.25,
         default_daily_bonus: float = 0.10,
-        default_required_channels: str = "",
+        default_required_channels: str = "@hhhhhhhhhhhhhxd",
+        default_activations_channel: str = "@hhhhhhhhhhhhhxd",
         default_support_username: str = "",
     ):
         self.db_path = db_path
@@ -50,6 +51,7 @@ class Database:
         self.default_referral_reward = default_referral_reward
         self.default_daily_bonus = default_daily_bonus
         self.default_required_channels = default_required_channels
+        self.default_activations_channel = default_activations_channel
         self.default_support_username = default_support_username
         self._conn: aiosqlite.Connection | None = None
 
@@ -180,6 +182,11 @@ class Database:
                 unlocked_at TEXT NOT NULL,
                 PRIMARY KEY (user_id, ach_key)
             );
+
+            CREATE TABLE IF NOT EXISTS admins (
+                user_id INTEGER PRIMARY KEY,
+                added_at TEXT NOT NULL
+            );
             """
         )
         # Safe migrations for existing DBs
@@ -190,9 +197,11 @@ class Database:
         await self._ensure_column("users", "favorite_range", "TEXT")
         await self._ensure_column("users", "last_daily_bonus", "TEXT")
         await self._ensure_column("users", "daily_streak", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("users", "lang", "TEXT NOT NULL DEFAULT 'ar'")
 
         await self._ensure_column("numbers_cache", "fail_streak", "INTEGER NOT NULL DEFAULT 0")
         await self._ensure_column("numbers_cache", "cooldown_until", "TEXT")
+        await self._ensure_column("numbers_cache", "is_custom", "INTEGER NOT NULL DEFAULT 0")
 
         await self._ensure_column("orders", "service", "TEXT NOT NULL DEFAULT 'عام'")
         await self._ensure_column("orders", "chat_id", "INTEGER")
@@ -203,6 +212,9 @@ class Database:
             "referral_reward": str(self.default_referral_reward),
             "daily_bonus": str(self.default_daily_bonus),
             "required_channels": self.default_required_channels,
+            "activations_channel": self.default_activations_channel,
+            "publish_activations": "1",
+            "admin_log_channel": "",
             "support_username": self.default_support_username,
             "maintenance_mode": "0",
         }
@@ -285,6 +297,49 @@ class Database:
 
     async def get_support_username(self) -> str:
         return (await self.get_setting("support_username", "")).strip()
+
+    async def get_activations_channel(self) -> str:
+        return (await self.get_setting("activations_channel", self.default_activations_channel)).strip()
+
+    async def is_publish_activations(self) -> bool:
+        return (await self.get_setting("publish_activations", "1")) == "1"
+
+    async def get_admin_log_channel(self) -> str:
+        return (await self.get_setting("admin_log_channel", "")).strip()
+
+    # ---------- Dynamic Admins & User Language ----------
+    async def is_admin(self, user_id: int | None, base_admins: tuple[int, ...]) -> bool:
+        if not user_id:
+            return False
+        if user_id in base_admins:
+            return True
+        async with self.conn.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,)) as cur:
+            return (await cur.fetchone()) is not None
+
+    async def add_admin(self, user_id: int) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO admins (user_id, added_at) VALUES (?, ?)",
+            (user_id, utc_now_iso()),
+        )
+        await self.conn.commit()
+
+    async def remove_admin(self, user_id: int) -> bool:
+        cur = await self.conn.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def get_admins(self) -> list[int]:
+        async with self.conn.execute("SELECT user_id FROM admins") as cur:
+            return [int(r["user_id"]) for r in await cur.fetchall()]
+
+    async def set_user_lang(self, user_id: int, lang: str) -> None:
+        await self.conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
+        await self.conn.commit()
+
+    async def get_user_lang(self, user_id: int) -> str:
+        async with self.conn.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,)) as cur:
+            row = await cur.fetchone()
+            return str(row["lang"]) if row and row["lang"] else "ar"
 
     # ---------- Users, VIP, Tickets & Favorites ----------
     async def upsert_user(
@@ -539,10 +594,10 @@ class Database:
         await self.conn.commit()
         return True, "✅ تم شحن الكود بنجاح!", amount
 
-    # ---------- Numbers Cache, Burn-Guard & Stock Alerts ----------
+    # ---------- Numbers Cache, Custom Combos, Burn-Guard & Stock Alerts ----------
     async def replace_numbers_cache(self, items: list[dict[str, Any]]) -> int:
         now = utc_now_iso()
-        await self.conn.execute("DELETE FROM numbers_cache")
+        await self.conn.execute("DELETE FROM numbers_cache WHERE is_custom = 0")
         rows = [
             (
                 str(item.get("number", "")).strip(),
@@ -550,6 +605,7 @@ class Database:
                 float(item.get("rate") or 0.0),
                 str(item.get("currency") or "USD"),
                 item.get("assigned_at"),
+                0,
                 now,
             )
             for item in items
@@ -558,13 +614,45 @@ class Database:
         await self.conn.executemany(
             """
             INSERT OR REPLACE INTO numbers_cache
-                (number, range_name, rate, currency, assigned_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (number, range_name, rate, currency, assigned_at, is_custom, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
         await self.conn.commit()
         return len(rows)
+
+    async def add_custom_combo(self, range_name: str, numbers: list[str]) -> int:
+        now = utc_now_iso()
+        clean_range = range_name.strip()
+        rows = [
+            (num.strip(), clean_range, 0.0, "USD", now, 1, now)
+            for num in numbers
+            if num.strip()
+        ]
+        await self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO numbers_cache
+                (number, range_name, rate, currency, assigned_at, is_custom, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        await self.conn.commit()
+        return len(rows)
+
+    async def get_custom_ranges(self) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            "SELECT range_name, COUNT(*) AS cnt FROM numbers_cache WHERE is_custom = 1 GROUP BY range_name"
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_custom_range(self, range_name: str) -> int:
+        cur = await self.conn.execute(
+            "DELETE FROM numbers_cache WHERE range_name = ? AND is_custom = 1", (range_name,)
+        )
+        await self.conn.commit()
+        return cur.rowcount
 
     async def mark_number_failed(self, number: str) -> None:
         async with self.conn.execute(

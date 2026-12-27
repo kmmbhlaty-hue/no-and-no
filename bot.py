@@ -41,6 +41,7 @@ async def main() -> None:
         default_referral_reward=config.default_referral_reward,
         default_daily_bonus=config.default_daily_bonus,
         default_required_channels=config.default_required_channels,
+        default_activations_channel=config.default_activations_channel,
         default_support_username=config.default_support_username,
     )
     await db.connect()

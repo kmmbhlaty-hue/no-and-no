@@ -64,6 +64,70 @@ def active_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _mask_number(number: str) -> str:
+    s = str(number).strip()
+    if len(s) <= 6:
+        return s[:2] + "****"
+    return s[:5] + "****" + s[-3:]
+
+
+async def _publish_activation_proof(
+    bot: Bot,
+    db: Database,
+    order: dict,
+    source: str,
+    otp: str | None,
+) -> None:
+    try:
+        if await db.is_publish_activations():
+            ch = await db.get_activations_channel()
+            if ch:
+                me = await bot.get_me()
+                flag = get_country_flag(order["range_name"])
+                masked = _mask_number(order["number"])
+                kb = InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="⚡ اطلب رقمك الآن",
+                                url=f"https://t.me/{me.username}",
+                            )
+                        ]
+                    ]
+                )
+                await bot.send_message(
+                    chat_id=ch,
+                    text=(
+                        f"✅ <b>تفعيل جديد تم بنجاح!</b>\n\n"
+                        f"📌 <b>التطبيق:</b> {order.get('service', 'عام')}\n"
+                        f"{flag} <b>الدولة/النطاق:</b> {order['range_name']}\n"
+                        f"📱 <b>الرقم:</b> <code>{masked}</code>\n"
+                        f"🏷 <b>المصدر:</b> {source}\n"
+                        f"💎 <b>تطوير:</b> <code>no and no</code>"
+                    ),
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+    except Exception as e:
+        logger.warning("Failed publishing activation proof: %s", e)
+
+    try:
+        log_ch = await db.get_admin_log_channel()
+        if log_ch:
+            await bot.send_message(
+                chat_id=log_ch,
+                text=(
+                    f"📥 <b>لوج OTP جديد (#{order['id']})</b>\n"
+                    f"👤 المستخدم: <code>{order['user_id']}</code>\n"
+                    f"📱 الرقم: <code>{order['number']}</code>\n"
+                    f"🔑 الكود: <code>{otp or '—'}</code> | المصدر: {source}"
+                ),
+                parse_mode="HTML",
+            )
+    except Exception as e:
+        logger.warning("Failed sending admin OTP log: %s", e)
+
+
 async def dispatch_stock_alerts(bot: Bot, db: Database) -> None:
     alerts = await db.pop_stock_alerts_for_available_ranges()
     for uid, rname in alerts:
@@ -219,6 +283,7 @@ async def poll_messages_loop(
                                 logger.warning(
                                     "Failed to deliver OTP to user %s: %s", order["user_id"], e
                                 )
+                            await _publish_activation_proof(bot, db, order, source, otp)
                         break
 
                 # 3. Update live progress bar every 2nd cycle (~24s) for remaining active orders

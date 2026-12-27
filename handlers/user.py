@@ -5,7 +5,7 @@ import random
 from typing import Any
 
 from aiogram import Bot, F, Router
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -50,7 +50,20 @@ def _range_id(range_name: str) -> str:
     return hashlib.md5(range_name.encode("utf-8")).hexdigest()[:12]
 
 
-def main_menu_keyboard() -> ReplyKeyboardMarkup:
+def main_menu_keyboard(lang: str = "ar") -> ReplyKeyboardMarkup:
+    if lang == "en":
+        return ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="📱 Buy Number"), KeyboardButton(text="⚡ Quick Buy")],
+                [KeyboardButton(text="💰 Profile & VIP"), KeyboardButton(text="🎰 Mystery Box")],
+                [KeyboardButton(text="🎁 Daily Bonus"), KeyboardButton(text="👥 Referrals")],
+                [KeyboardButton(text="🎫 Redeem Code"), KeyboardButton(text="💸 Transfer")],
+                [KeyboardButton(text="📋 My Orders"), KeyboardButton(text="🧾 Transactions")],
+                [KeyboardButton(text="🏆 Leaderboard"), KeyboardButton(text="🔔 Stock Alerts")],
+                [KeyboardButton(text="💳 Topup / Support"), KeyboardButton(text="🌐 اللغة / Language")],
+            ],
+            resize_keyboard=True,
+        )
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📱 طلب رقم جديد"), KeyboardButton(text="⚡ شراء سريع")],
@@ -59,7 +72,7 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="🎫 كود شحن"), KeyboardButton(text="💸 تحويل رصيد")],
             [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="🧾 سجل المعاملات")],
             [KeyboardButton(text="🏆 المتصدرين"), KeyboardButton(text="🔔 تنبيهات التوفر")],
-            [KeyboardButton(text="💳 شحن / دعم")],
+            [KeyboardButton(text="💳 شحن / دعم"), KeyboardButton(text="🌐 اللغة / Language")],
         ],
         resize_keyboard=True,
     )
@@ -234,6 +247,20 @@ async def cmd_start(
         await message.answer("🚫 حسابك محظور من استخدام البوت.")
         return
 
+    if is_new:
+        try:
+            log_ch = await db.get_admin_log_channel()
+            if log_ch:
+                await bot.send_message(
+                    log_ch,
+                    f"🆕 <b>مستخدم جديد انضم للبوت!</b>\n"
+                    f"👤 {user['full_name']} (@{user['username'] or '—'})\n"
+                    f"🆔 <code>{user['user_id']}</code>",
+                    parse_mode="HTML",
+                )
+        except Exception:
+            pass
+
     if is_new and command.args and command.args.startswith("ref_"):
         ref_raw = command.args[4:]
         if ref_raw.isdigit():
@@ -259,6 +286,7 @@ async def cmd_start(
         )
         return
 
+    lang = user.get("lang", "ar")
     tier_name, cashback_rate, _ = get_vip_tier(int(user.get("completed_count", 0)))
     welcome_ticket = "\n🎁 حصلت على <b>1 تذكرة حظ مجانية</b> — جرب <b>🎰 صندوق الحظ</b>!" if is_new else ""
     welcome_caption = (
@@ -268,6 +296,7 @@ async def cmd_start(
         f"┃ 🏅 <b>الرتبة:</b> {tier_name} (كاش باك {int(cashback_rate * 100)}%)\n"
         f"┃ 💰 <b>الرصيد:</b> <b>{user['balance']:.2f}$</b>\n"
         f"┃ 🎟 <b>تذاكر الحظ:</b> <b>{user.get('tickets', 0)}</b>\n"
+        f"┃ 👨‍💻 <b>المطور:</b> <code>{config.developer_name}</code>\n"
         f"╚══════════════════════╝"
         f"{welcome_ticket}"
     )
@@ -277,17 +306,51 @@ async def cmd_start(
         chat_id=message.chat.id,
         section="welcome",
         caption=welcome_caption,
-        reply_markup=main_menu_keyboard(),
+        reply_markup=main_menu_keyboard(lang),
     )
+    act_ch = await db.get_activations_channel()
+    ch_clean = act_ch.lstrip("@") if act_ch else "hhhhhhhhhhhhhxd"
     quick_inline = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📱 اطلب رقم الآن", callback_data="go_buy"),
                 InlineKeyboardButton(text="🎰 افتح صندوق الحظ", callback_data="open_box"),
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📢 قناة التفعيلات والإثباتات",
+                    url=f"https://t.me/{ch_clean}",
+                )
+            ],
         ]
     )
     await message.answer("⚡ <b>اختصارات سريعة:</b>", reply_markup=quick_inline, parse_mode="HTML")
+
+
+@router.message(Command("language"))
+@router.message(F.text == "🌐 اللغة / Language")
+async def language_menu(message: Message) -> None:
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🇸🇦 العربية", callback_data="lang:ar"),
+                InlineKeyboardButton(text="🇺🇸 English", callback_data="lang:en"),
+            ]
+        ]
+    )
+    await message.answer("🌐 <b>اختر لغة البوت / Choose Language:</b>", reply_markup=kb, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("lang:"))
+async def cb_set_language(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user:
+        return
+    lang = callback.data.split(":", 1)[1]  # type: ignore[union-attr]
+    await db.set_user_lang(callback.from_user.id, lang)
+    msg = "✅ تم تغيير اللغة إلى <b>العربية</b>!" if lang == "ar" else "✅ Language changed to <b>English</b>!"
+    if callback.message:
+        await callback.message.answer(msg, reply_markup=main_menu_keyboard(lang), parse_mode="HTML")
+    await callback.answer("OK ✅")
 
 
 @router.callback_query(F.data == "check_sub")
@@ -308,7 +371,7 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot, db: Database, config: 
     await callback.answer("تم التفعيل ✅")
 
 
-@router.message(F.text == "💰 حسابي و VIP")
+@router.message(F.text.in_({"💰 حسابي و VIP", "💰 Profile & VIP"}))
 async def show_balance(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -353,7 +416,7 @@ async def show_balance(
 
 
 # ---------- Mystery Box ----------
-@router.message(F.text == "🎰 صندوق الحظ")
+@router.message(F.text.in_({"🎰 صندوق الحظ", "🎰 Mystery Box"}))
 async def mystery_box_menu(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -440,7 +503,7 @@ async def cb_open_box(callback: CallbackQuery, db: Database) -> None:
 
 
 # ---------- Daily Bonus & Referrals & Leaderboard ----------
-@router.message(F.text == "🎁 الهدية اليومية")
+@router.message(F.text.in_({"🎁 الهدية اليومية", "🎁 Daily Bonus"}))
 async def daily_bonus_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -480,7 +543,7 @@ async def daily_bonus_handler(
         )
 
 
-@router.message(F.text == "👥 دعوة الأصدقاء")
+@router.message(F.text.in_({"👥 دعوة الأصدقاء", "👥 Referrals"}))
 async def referral_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -501,7 +564,7 @@ async def referral_handler(
     )
 
 
-@router.message(F.text == "🏆 المتصدرين")
+@router.message(F.text.in_({"🏆 المتصدرين", "🏆 Leaderboard"}))
 async def leaderboard_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -527,7 +590,7 @@ async def leaderboard_handler(
 
 
 # ---------- Stock Alerts ----------
-@router.message(F.text == "🔔 تنبيهات التوفر")
+@router.message(F.text.in_({"🔔 تنبيهات التوفر", "🔔 Stock Alerts"}))
 async def stock_alerts_menu(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -577,7 +640,7 @@ async def cb_add_alert(callback: CallbackQuery, db: Database) -> None:
 
 
 # ---------- Support, Orders, Vouchers, Transfers ----------
-@router.message(F.text == "💳 شحن / دعم")
+@router.message(F.text.in_({"💳 شحن / دعم", "💳 Topup / Support"}))
 async def support_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -587,12 +650,15 @@ async def support_handler(
         return
 
     support = await db.get_support_username()
+    act_ch = await db.get_activations_channel() or "@hhhhhhhhhhhhhxd"
     support_line = f"📞 <b>للتواصل والشحن:</b> {support}\n" if support else ""
     await message.answer(
         f"💳 <b>شحن الرصيد والدعم الفني</b>\n\n"
         f"🆔 <b>معرف حسابك (ID):</b> <code>{user['user_id']}</code>\n"
         f"💰 <b>رصيدك الحالي:</b> {user['balance']:.2f}$\n"
-        f"{support_line}\n"
+        f"{support_line}"
+        f"📢 <b>قناة البوت:</b> {act_ch}\n"
+        f"👨‍💻 <b>تطوير:</b> <code>{config.developer_name}</code>\n\n"
         f"ℹ️ <b>مميزات البوت الحصرية:</b>\n"
         f"• 🔥 تقييم حي لنسبة نجاح وسرعة كل دولة.\n"
         f"• 🛡 حماية ضد الأرقام المحروقة.\n"
@@ -602,7 +668,7 @@ async def support_handler(
     )
 
 
-@router.message(F.text == "🧾 سجل المعاملات")
+@router.message(F.text.in_({"🧾 سجل المعاملات", "🧾 Transactions"}))
 async def show_transactions(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -625,7 +691,7 @@ async def show_transactions(
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
-@router.message(F.text == "📋 طلباتي")
+@router.message(F.text.in_({"📋 طلباتي", "📋 My Orders"}))
 async def show_orders(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -656,7 +722,7 @@ async def show_orders(
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
-@router.message(F.text == "🎫 كود شحن")
+@router.message(F.text.in_({"🎫 كود شحن", "🎫 Redeem Code"}))
 async def voucher_prompt(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -694,7 +760,7 @@ async def voucher_process(message: Message, db: Database, state: FSMContext) -> 
         await message.answer(msg, reply_markup=main_menu_keyboard())
 
 
-@router.message(F.text == "💸 تحويل رصيد")
+@router.message(F.text.in_({"💸 تحويل رصيد", "💸 Transfer"}))
 async def transfer_prompt(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -768,7 +834,7 @@ async def transfer_amount(
 
 
 # ---------- 1-Tap Quick Buy ----------
-@router.message(F.text == "⚡ شراء سريع")
+@router.message(F.text.in_({"⚡ شراء سريع", "⚡ Quick Buy"}))
 async def quick_buy_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
@@ -821,7 +887,7 @@ async def quick_buy_handler(
 
 
 # ---------- Order Flow: Service -> Country/Range -> Number ----------
-@router.message(F.text == "📱 طلب رقم جديد")
+@router.message(F.text.in_({"📱 طلب رقم جديد", "📱 Buy Number"}))
 async def start_order_flow(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
 ) -> None:
