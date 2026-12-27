@@ -28,13 +28,14 @@ router = Router()
 RANGES_PER_PAGE = 8
 
 SERVICES: dict[str, str] = {
-    "wa": "🟢 واتساب",
-    "tg": "🔵 تليجرام",
-    "fb": "📘 فيسبوك",
-    "ig": "📸 إنستجرام",
-    "gg": "🔍 جوجل",
-    "tt": "🎵 تيك توك",
-    "all": "🌐 أي تطبيق",
+    "wa": "🟢 WhatsApp",
+    "fb": "📘 Facebook",
+    "ig": "📸 Instagram",
+    "imo": "💬 IMO",
+    "tt": "🎵 TikTok",
+    "tg": "🔵 Telegram",
+    "gg": "🔍 Google",
+    "all": "🌐 All Apps / عام",
 }
 
 
@@ -143,15 +144,11 @@ def build_main_menu_inline(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_services_keyboard(lang: str = "ar") -> InlineKeyboardMarkup:
-    items = list(SERVICES.items())
+def build_services_keyboard(lang: str = "ar", total_available: int = 0) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(items), 2):
-        row = [
-            InlineKeyboardButton(text=label, callback_data=f"srv:{code}")
-            for code, label in items[i : i + 2]
-        ]
-        rows.append(row)
+    count_suffix = f" ({total_available:,})" if total_available > 0 else ""
+    for code, label in SERVICES.items():
+        rows.append([InlineKeyboardButton(text=f"{label}{count_suffix}", callback_data=f"srv:{code}")])
     back_txt = "🔙 القائمة الرئيسية" if lang == "ar" else "🔙 Back to Main"
     rows.append([InlineKeyboardButton(text=back_txt, callback_data="back_to_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -424,6 +421,23 @@ async def cmd_start(
         await rm.delete()
     except Exception:
         pass
+
+    if command.args == "buy":
+        ranges = await db.get_available_ranges()
+        total_avail = sum(int(r["available_count"]) for r in ranges)
+        lang = user.get("lang", "ar")
+        await send_section_media(
+            bot=bot,
+            db=db,
+            chat_id=message.chat.id,
+            section="buy",
+            caption=(
+                f"🌐 <b>اختر المنصة</b>\n"
+                f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>"
+            ),
+            inline_markup=build_services_keyboard(lang, total_avail),
+        )
+        return
 
     await _send_home_screen(bot, db, config, message.chat.id, user, is_new=is_new)
 
@@ -1261,8 +1275,9 @@ async def start_order_flow(
         return
 
     lang = user.get("lang", "ar")
+    total_avail = sum(int(r["available_count"]) for r in ranges)
     caption = (
-        f"📲 <b>اختر التطبيق المطلوب تفعيله:</b>\n"
+        f"🌐 <b>اختر المنصة</b>\n"
         f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n"
         f"🔥 النطاقات مرتبة تلقائياً حسب أعلى نسبة نجاح وسرعة!"
     )
@@ -1273,7 +1288,7 @@ async def start_order_flow(
             chat_id=chat_id,
             section="buy",
             caption=caption,
-            inline_markup=build_services_keyboard(lang),
+            inline_markup=build_services_keyboard(lang, total_avail),
         )
         await event.answer()
     else:
@@ -1283,7 +1298,7 @@ async def start_order_flow(
             chat_id=chat_id,
             section="buy",
             caption=caption,
-            inline_markup=build_services_keyboard(lang),
+            inline_markup=build_services_keyboard(lang, total_avail),
         )
 
 

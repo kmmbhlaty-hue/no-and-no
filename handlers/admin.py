@@ -14,7 +14,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 from config import Config
 from database import Database
 from ivasms_client import IvasmsApiError, IvasmsClient
-from poller import dispatch_stock_alerts
+from poller import dispatch_stock_alerts, publish_stock_announcement
 
 router = Router()
 
@@ -131,6 +131,8 @@ async def cb_sync_numbers(
         items = await client.get_all_numbers()
         count = await db.replace_numbers_cache(items)
         await dispatch_stock_alerts(bot, db)
+        if count > 0:
+            await publish_stock_announcement(bot, db, "iVASMS Global", count)
         if callback.message:
             await callback.message.answer(
                 f"✅ تمت مزامنة iVASMS بنجاح! عدد الأرقام: <b>{count}</b>", parse_mode="HTML"
@@ -268,6 +270,10 @@ async def msg_combo_range(message: Message, bot: Bot, db: Database, state: FSMCo
             await state.clear()
             await dispatch_stock_alerts(bot, db)
             ranges_count = len({it["range_name"] for it in items})
+            first_range = items[0]["range_name"]
+            await publish_stock_announcement(
+                bot, db, first_range if ranges_count == 1 else f"{first_range} +{ranges_count - 1}", added
+            )
             await message.answer(
                 f"✅ تم استيراد <b>{added}</b> رقم عبر <b>{ranges_count}</b> نطاق من ملف <code>{message.document.file_name}</code> بنجاح!",
                 parse_mode="HTML",
@@ -317,6 +323,7 @@ async def msg_combo_file(message: Message, bot: Bot, db: Database, state: FSMCon
     added = await db.add_custom_combo(range_name, numbers)
     await state.clear()
     await dispatch_stock_alerts(bot, db)
+    await publish_stock_announcement(bot, db, range_name, added)
     await message.answer(
         f"✅ تم إضافة <b>{added}</b> رقم في النطاق <code>{range_name}</code> بنجاح!",
         parse_mode="HTML",

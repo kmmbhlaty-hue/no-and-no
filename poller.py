@@ -73,11 +73,26 @@ def active_order_keyboard(order_id: int, number: str = "") -> InlineKeyboardMark
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _mask_number(number: str) -> str:
-    s = str(number).strip()
+def _styled_button(**kwargs) -> InlineKeyboardButton:
+    """Create InlineKeyboardButton with optional Bot API `style` if supported by installed aiogram."""
+    style = kwargs.pop("style", None)
+    if style:
+        try:
+            return InlineKeyboardButton(**kwargs, style=style)
+        except Exception:
+            pass
+    return InlineKeyboardButton(**kwargs)
+
+
+def _mask_number_parts(number: str) -> tuple[str, str]:
+    s = str(number).lstrip("+").strip()
     if len(s) <= 6:
-        return s[:2] + "****"
-    return s[:5] + "****" + s[-3:]
+        return s[:3], s[-2:]
+    return s[:3], s[-3:]
+
+
+def _detect_sms_lang(text: str) -> str:
+    return "AR" if any("\u0600" <= ch <= "\u06FF" for ch in (text or "")) else "EN"
 
 
 async def _publish_activation_proof(
@@ -86,33 +101,43 @@ async def _publish_activation_proof(
     order: dict,
     source: str,
     otp: str | None,
+    text_body: str = "",
 ) -> None:
     try:
         if await db.is_publish_activations():
             ch = await db.get_activations_channel()
             if ch:
                 me = await bot.get_me()
+                ch_clean = ch.lstrip("@")
                 flag = get_country_flag(order["range_name"])
-                masked = _mask_number(order["number"])
+                prefix, suffix = _mask_number_parts(order["number"])
+                sms_lang = _detect_sms_lang(text_body)
+                otp_display = otp or "—"
                 kb = InlineKeyboardMarkup(
                     inline_keyboard=[
                         [
-                            InlineKeyboardButton(
-                                text="⚡ اطلب رقمك الآن",
+                            _styled_button(
+                                text="📢 Channel",
+                                url=f"https://t.me/{ch_clean}",
+                                style="success",
+                            ),
+                            _styled_button(
+                                text="🤖 Panel",
                                 url=f"https://t.me/{me.username}",
-                            )
+                                style="success",
+                            ),
                         ]
                     ]
                 )
                 await bot.send_message(
                     chat_id=ch,
                     text=(
-                        f"✅ <b>تفعيل جديد تم بنجاح!</b>\n\n"
-                        f"📌 <b>التطبيق:</b> {order.get('service', 'عام')}\n"
-                        f"{flag} <b>الدولة/النطاق:</b> {order['range_name']}\n"
-                        f"📱 <b>الرقم:</b> <code>{masked}</code>\n"
-                        f"🏷 <b>المصدر:</b> {source}\n"
-                        f"💎 <b>تطوير:</b> <code>no and no</code>"
+                        f"💎 <b><i>NO AND NO</i></b>\n"
+                        f"📌 <b>{order.get('service', 'OTP')}</b> — <b>{order['range_name']}</b> {flag}\n\n"
+                        f"<blockquote>"
+                        f"📞 <code>{prefix}</code> 🐋 <code>{suffix}</code>   |   文 <b>#{sms_lang}</b>\n"
+                        f"✔️ Prefix   |   🛡 <code>{otp_display}</code>"
+                        f"</blockquote>"
                     ),
                     reply_markup=kb,
                     parse_mode="HTML",
@@ -135,6 +160,43 @@ async def _publish_activation_proof(
             )
     except Exception as e:
         logger.warning("Failed sending admin OTP log: %s", e)
+
+
+async def publish_stock_announcement(
+    bot: Bot, db: Database, range_name: str, count: int
+) -> None:
+    """Post a sleek 'تخزين جديد' card to the activations channel."""
+    try:
+        if not await db.is_publish_activations():
+            return
+        ch = await db.get_activations_channel()
+        if not ch or count <= 0:
+            return
+        me = await bot.get_me()
+        flag = get_country_flag(range_name)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    _styled_button(
+                        text=f"{flag} {range_name} ↗",
+                        url=f"https://t.me/{me.username}?start=buy",
+                        style="primary",
+                    )
+                ]
+            ]
+        )
+        await bot.send_message(
+            chat_id=ch,
+            text=(
+                f"🔻 <b>تخزين جديد — NO AND NO</b>\n\n"
+                f"<blockquote>{flag} <b>{range_name}</b>  |  🎉 <b>{count:,}</b> رقم</blockquote>\n"
+                f"<i>🎉 أرقام جديدة متاحة الآن، اضغط بالأسفل لتحصل على رقمك!</i>"
+            ),
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.warning("Failed publishing stock announcement: %s", e)
 
 
 async def dispatch_stock_alerts(bot: Bot, db: Database) -> None:
@@ -309,7 +371,7 @@ async def poll_messages_loop(
                                 logger.warning(
                                     "Failed to deliver OTP to user %s: %s", order["user_id"], e
                                 )
-                            await _publish_activation_proof(bot, db, order, source, otp)
+                            await _publish_activation_proof(bot, db, order, source, otp, text_body)
                         break
 
                 # 3. Update live progress bar every 2nd cycle (~24s) for remaining active orders
