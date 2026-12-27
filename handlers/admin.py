@@ -770,6 +770,68 @@ async def msg_setprice_exec(message: Message, db: Database, state: FSMContext) -
     await message.answer(f"✅ تم تعيين السعر الافتراضي إلى <b>{price:.2f}$</b>", parse_mode="HTML")
 
 
+@router.callback_query(F.data.startswith("adm:w_ok:"))
+async def cb_withdraw_approve(
+    callback: CallbackQuery, config: Config, db: Database, bot: Bot
+) -> None:
+    if not await db.is_admin(callback.from_user.id, config.admin_ids):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+    wid = int(callback.data.split(":", 2)[2])  # type: ignore[union-attr]
+    w = await db.process_withdrawal(wid, approve=True)
+    if not w:
+        await callback.answer("الطلب تمت معالجته بالفعل.", show_alert=True)
+        return
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ <b>تمت الموافقة على طلب السحب #{wid}</b>\n"
+            f"👤 المستخدم: <code>{w['user_id']}</code> | 💵 {w['amount']:.2f}$",
+            parse_mode="HTML",
+        )
+    try:
+        await bot.send_message(
+            int(w["user_id"]),
+            f"✅ <b>تمت الموافقة على طلب السحب #{wid}!</b>\n"
+            f"💵 المبلغ: <b>{w['amount']:.2f}$</b>\n"
+            f"💳 الوسيلة: {w['method']}\n"
+            f"تم التحويل إلى: <code>{w['wallet']}</code>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    await callback.answer("تمت الموافقة ✅")
+
+
+@router.callback_query(F.data.startswith("adm:w_no:"))
+async def cb_withdraw_reject(
+    callback: CallbackQuery, config: Config, db: Database, bot: Bot
+) -> None:
+    if not await db.is_admin(callback.from_user.id, config.admin_ids):
+        await callback.answer("غير مصرح", show_alert=True)
+        return
+    wid = int(callback.data.split(":", 2)[2])  # type: ignore[union-attr]
+    w = await db.process_withdrawal(wid, approve=False)
+    if not w:
+        await callback.answer("الطلب تمت معالجته بالفعل.", show_alert=True)
+        return
+    if callback.message:
+        await callback.message.edit_text(
+            f"❌ <b>تم رفض طلب السحب #{wid} وإرجاع الرصيد</b>\n"
+            f"👤 المستخدم: <code>{w['user_id']}</code> | 💵 {w['amount']:.2f}$",
+            parse_mode="HTML",
+        )
+    try:
+        await bot.send_message(
+            int(w["user_id"]),
+            f"❌ <b>تم رفض طلب السحب #{wid}.</b>\n"
+            f"تم استرداد <b>{w['amount']:.2f}$</b> إلى رصيدك في البوت.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    await callback.answer("تم الرفض والاسترداد ✅")
+
+
 # ---------- Legacy Slash Commands (kept for convenience) ----------
 @router.message(Command("addbal"))
 async def cmd_add_balance(message: Message, config: Config, db: Database) -> None:

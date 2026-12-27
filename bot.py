@@ -4,6 +4,7 @@ import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand
 from aiohttp import web
 
 from config import load_config
@@ -76,6 +77,18 @@ async def main() -> None:
     )
 
     try:
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="تشغيل البوت / Start the bot"),
+                BotCommand(command="getnumber", description="طلب رقم جديد / Get a number"),
+                BotCommand(command="account", description="حسابي و VIP / My account"),
+                BotCommand(command="bonus", description="الهدية اليومية / Daily bonus"),
+                BotCommand(command="withdraw", description="سحب الرصيد / Withdraw balance"),
+                BotCommand(command="hom", description="القائمة الرئيسية / Main menu"),
+                BotCommand(command="language", description="تغيير اللغة / Change language"),
+                BotCommand(command="help", description="دليل الاستخدام / Help guide"),
+            ]
+        )
         logger.info("Bot started polling Telegram updates...")
         await dp.start_polling(bot)
     finally:

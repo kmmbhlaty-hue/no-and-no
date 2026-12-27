@@ -44,6 +44,9 @@ class UserStates(StatesGroup):
     waiting_voucher_code = State()
     waiting_transfer_id = State()
     waiting_transfer_amount = State()
+    waiting_withdraw_amount = State()
+    waiting_withdraw_method = State()
+    waiting_withdraw_wallet = State()
 
 
 def _range_id(range_name: str) -> str:
@@ -57,22 +60,24 @@ def main_menu_keyboard(lang: str = "ar") -> ReplyKeyboardMarkup:
                 [KeyboardButton(text="📱 Buy Number"), KeyboardButton(text="⚡ Quick Buy")],
                 [KeyboardButton(text="💰 Profile & VIP"), KeyboardButton(text="🎰 Mystery Box")],
                 [KeyboardButton(text="🎁 Daily Bonus"), KeyboardButton(text="👥 Referrals")],
-                [KeyboardButton(text="🎫 Redeem Code"), KeyboardButton(text="💸 Transfer")],
-                [KeyboardButton(text="📋 My Orders"), KeyboardButton(text="🧾 Transactions")],
-                [KeyboardButton(text="🏆 Leaderboard"), KeyboardButton(text="🔔 Stock Alerts")],
-                [KeyboardButton(text="💳 Topup / Support"), KeyboardButton(text="🌐 اللغة / Language")],
-            ],
-            resize_keyboard=True,
-        )
+            [KeyboardButton(text="🎫 Redeem Code"), KeyboardButton(text="💸 Transfer")],
+            [KeyboardButton(text="🏦 Withdraw"), KeyboardButton(text="📋 My Orders")],
+            [KeyboardButton(text="🧾 Transactions"), KeyboardButton(text="🏆 Leaderboard")],
+            [KeyboardButton(text="🔔 Stock Alerts"), KeyboardButton(text="💳 Topup / Support")],
+            [KeyboardButton(text="🌐 اللغة / Language")],
+        ],
+        resize_keyboard=True,
+    )
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📱 طلب رقم جديد"), KeyboardButton(text="⚡ شراء سريع")],
             [KeyboardButton(text="💰 حسابي و VIP"), KeyboardButton(text="🎰 صندوق الحظ")],
             [KeyboardButton(text="🎁 الهدية اليومية"), KeyboardButton(text="👥 دعوة الأصدقاء")],
             [KeyboardButton(text="🎫 كود شحن"), KeyboardButton(text="💸 تحويل رصيد")],
-            [KeyboardButton(text="📋 طلباتي"), KeyboardButton(text="🧾 سجل المعاملات")],
-            [KeyboardButton(text="🏆 المتصدرين"), KeyboardButton(text="🔔 تنبيهات التوفر")],
-            [KeyboardButton(text="💳 شحن / دعم"), KeyboardButton(text="🌐 اللغة / Language")],
+            [KeyboardButton(text="🏦 سحب الرصيد"), KeyboardButton(text="📋 طلباتي")],
+            [KeyboardButton(text="🧾 سجل المعاملات"), KeyboardButton(text="🏆 المتصدرين")],
+            [KeyboardButton(text="🔔 تنبيهات التوفر"), KeyboardButton(text="💳 شحن / دعم")],
+            [KeyboardButton(text="🌐 اللغة / Language")],
         ],
         resize_keyboard=True,
     )
@@ -371,6 +376,37 @@ async def cb_check_sub(callback: CallbackQuery, bot: Bot, db: Database, config: 
     await callback.answer("تم التفعيل ✅")
 
 
+@router.message(Command("hom"))
+async def cmd_hom(message: Message, bot: Bot, db: Database, config: Config, state: FSMContext) -> None:
+    await state.clear()
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+    lang = user.get("lang", "ar")
+    await message.answer(
+        f"🏠 <b>القائمة الرئيسية — {config.developer_name}</b>\nاختر الخدمة المطلوبة من الأزرار بالأسفل:",
+        reply_markup=main_menu_keyboard(lang),
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message, config: Config) -> None:
+    await message.answer(
+        f"📖 <b>دليل استخدام البوت — {config.developer_name}</b>\n\n"
+        "• <code>/start</code> — تشغيل البوت والقائمة الرئيسية\n"
+        "• <code>/getnumber</code> — طلب رقم جديد\n"
+        "• <code>/account</code> — حسابي، الرصيد، ورتبة VIP\n"
+        "• <code>/bonus</code> — استلام الهدية اليومية\n"
+        "• <code>/withdraw</code> — طلب سحب رصيد\n"
+        "• <code>/language</code> — تغيير اللغة (عربي / English)\n"
+        "• <code>/hom</code> — الرجوع للقائمة الرئيسية\n\n"
+        f"⏱ مهلة استلام الكود: <b>{config.otp_timeout_minutes} دقائق</b> (لا يتم خصم الرصيد إذا لم يصل الكود).",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("account"))
 @router.message(F.text.in_({"💰 حسابي و VIP", "💰 Profile & VIP"}))
 async def show_balance(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -503,6 +539,7 @@ async def cb_open_box(callback: CallbackQuery, db: Database) -> None:
 
 
 # ---------- Daily Bonus & Referrals & Leaderboard ----------
+@router.message(Command("bonus"))
 @router.message(F.text.in_({"🎁 الهدية اليومية", "🎁 Daily Bonus"}))
 async def daily_bonus_handler(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
@@ -833,6 +870,123 @@ async def transfer_amount(
             pass
 
 
+# ---------- Withdraw Balance ----------
+@router.message(Command("withdraw"))
+@router.message(F.text.in_({"🏦 سحب الرصيد", "🏦 Withdraw"}))
+async def withdraw_prompt(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    user = await _ensure_access(message, bot, db, config)
+    if not user:
+        return
+    await state.set_state(UserStates.waiting_withdraw_amount)
+    await message.answer(
+        f"🏦 <b>طلب سحب رصيد — {config.developer_name}</b>\n"
+        f"💰 رصيدك الحالي: <b>{user['balance']:.2f}$</b>\n\n"
+        "أرسل الآن <b>المبلغ</b> الذي تريد سحبه (أو اكتب <code>إلغاء</code>):",
+        parse_mode="HTML",
+    )
+
+
+@router.message(UserStates.waiting_withdraw_amount)
+async def withdraw_amount(message: Message, db: Database, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if text in ("إلغاء", "الغاء", "/cancel"):
+        await state.clear()
+        await message.answer("تم الإلغاء.", reply_markup=main_menu_keyboard())
+        return
+    try:
+        amount = float(text)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ أدخل مبلغاً صحيحاً أكبر من صفر.")
+        return
+
+    user = await db.get_user(message.from_user.id) if message.from_user else None
+    if not user or float(user["balance"]) < amount:
+        await state.clear()
+        await message.answer("❌ رصيدك غير كافٍ لهذا المبلغ.", reply_markup=main_menu_keyboard())
+        return
+
+    await state.update_data(w_amount=amount)
+    await state.set_state(UserStates.waiting_withdraw_method)
+    await message.answer(
+        "💳 أرسل <b>وسيلة السحب</b> (مثال: فودافون كاش، USDT TRC20، Binance Pay، آسيا سيل):",
+        parse_mode="HTML",
+    )
+
+
+@router.message(UserStates.waiting_withdraw_method)
+async def withdraw_method(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if text in ("إلغاء", "الغاء", "/cancel"):
+        await state.clear()
+        await message.answer("تم الإلغاء.", reply_markup=main_menu_keyboard())
+        return
+    await state.update_data(w_method=text[:50])
+    await state.set_state(UserStates.waiting_withdraw_wallet)
+    await message.answer("📝 أرسل الآن <b>رقم المحفظة / عنوان السحب</b>:", parse_mode="HTML")
+
+
+@router.message(UserStates.waiting_withdraw_wallet)
+async def withdraw_wallet(
+    message: Message, bot: Bot, db: Database, config: Config, state: FSMContext
+) -> None:
+    wallet = (message.text or "").strip()
+    if wallet in ("إلغاء", "الغاء", "/cancel"):
+        await state.clear()
+        await message.answer("تم الإلغاء.", reply_markup=main_menu_keyboard())
+        return
+
+    data = await state.get_data()
+    amount = float(data["w_amount"])
+    method = str(data["w_method"])
+    await state.clear()
+    if not message.from_user:
+        return
+
+    w, err = await db.create_withdrawal(message.from_user.id, amount, method, wallet[:120])
+    if not w:
+        await message.answer(f"❌ {err}", reply_markup=main_menu_keyboard())
+        return
+
+    await message.answer(
+        f"✅ <b>تم إرسال طلب السحب #{w['id']} للإدارة!</b>\n"
+        f"💵 المبلغ: <b>{amount:.2f}$</b>\n"
+        f"💳 الوسيلة: {method}\n"
+        f"📝 المحفظة: <code>{wallet}</code>\n\n"
+        "⏳ سيتم مراجعته وإبلاغك فور التنفيذ.",
+        reply_markup=main_menu_keyboard(),
+        parse_mode="HTML",
+    )
+
+    # Notify all admins (base + dynamic)
+    all_admins = set(config.admin_ids) | set(await db.get_admins())
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ موافقة", callback_data=f"adm:w_ok:{w['id']}"),
+                InlineKeyboardButton(text="❌ رفض واسترداد", callback_data=f"adm:w_no:{w['id']}"),
+            ]
+        ]
+    )
+    for aid in all_admins:
+        try:
+            await bot.send_message(
+                aid,
+                f"🏦 <b>طلب سحب رصيد جديد #{w['id']}</b>\n\n"
+                f"👤 المستخدم: <code>{message.from_user.id}</code> (@{message.from_user.username or '—'})\n"
+                f"💵 المبلغ: <b>{amount:.2f}$</b>\n"
+                f"💳 الوسيلة: {method}\n"
+                f"📝 المحفظة: <code>{wallet}</code>",
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
 # ---------- 1-Tap Quick Buy ----------
 @router.message(F.text.in_({"⚡ شراء سريع", "⚡ Quick Buy"}))
 async def quick_buy_handler(
@@ -887,6 +1041,7 @@ async def quick_buy_handler(
 
 
 # ---------- Order Flow: Service -> Country/Range -> Number ----------
+@router.message(Command("getnumber"))
 @router.message(F.text.in_({"📱 طلب رقم جديد", "📱 Buy Number"}))
 async def start_order_flow(
     message: Message, bot: Bot, db: Database, config: Config, state: FSMContext

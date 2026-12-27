@@ -187,6 +187,17 @@ class Database:
                 user_id INTEGER PRIMARY KEY,
                 added_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS withdrawals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                method TEXT NOT NULL,
+                wallet TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                processed_at TEXT
+            );
             """
         )
         # Safe migrations for existing DBs
@@ -513,6 +524,60 @@ class Database:
         await self.log_tx(to_id, "transfer_in", amount, f"تحويل من {from_id}")
         await self.conn.commit()
         return True, "تم التحويل بنجاح."
+
+    # ---------- Withdrawals ----------
+    async def create_withdrawal(
+        self, user_id: int, amount: float, method: str, wallet: str
+    ) -> tuple[dict[str, Any] | None, str]:
+        if amount <= 0:
+            return None, "المبلغ يجب أن يكون أكبر من صفر."
+        user = await self.get_user(user_id)
+        if not user or float(user["balance"]) < amount:
+            return None, "رصيدك غير كافٍ لإتمام طلب السحب."
+
+        await self.conn.execute(
+            "UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+            (amount, user_id, amount),
+        )
+        now = utc_now_iso()
+        cur = await self.conn.execute(
+            "INSERT INTO withdrawals (user_id, amount, method, wallet, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?)",
+            (user_id, amount, method, wallet, now),
+        )
+        wid = cur.lastrowid
+        await self.log_tx(user_id, "withdraw_hold", -amount, f"طلب سحب #{wid} ({method})")
+        await self.conn.commit()
+        return await self.get_withdrawal(wid), ""  # type: ignore[arg-type]
+
+    async def get_withdrawal(self, wid: int) -> dict[str, Any] | None:
+        async with self.conn.execute("SELECT * FROM withdrawals WHERE id = ?", (wid,)) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def process_withdrawal(self, wid: int, approve: bool) -> dict[str, Any] | None:
+        w = await self.get_withdrawal(wid)
+        if not w or w["status"] != "pending":
+            return None
+        new_status = "approved" if approve else "rejected"
+        now = utc_now_iso()
+        await self.conn.execute(
+            "UPDATE withdrawals SET status = ?, processed_at = ? WHERE id = ? AND status = 'pending'",
+            (new_status, now, wid),
+        )
+        if not approve:
+            await self.conn.execute(
+                "UPDATE users SET balance = balance + ? WHERE user_id = ?",
+                (float(w["amount"]), int(w["user_id"])),
+            )
+            await self.log_tx(
+                int(w["user_id"]),
+                "withdraw_refund",
+                float(w["amount"]),
+                f"استرداد طلب سحب مرفوض #{wid}",
+            )
+        await self.conn.commit()
+        return await self.get_withdrawal(wid)
 
     async def set_banned(self, user_id: int, banned: bool) -> bool:
         cur = await self.conn.execute(

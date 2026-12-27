@@ -50,5 +50,5 @@ def load_config() -> Config:
         default_required_channels=os.getenv("REQUIRED_CHANNELS", "@hhhhhhhhhhhhhxd").strip(),
         default_activations_channel=os.getenv("ACTIVATIONS_CHANNEL", "@hhhhhhhhhhhhhxd").strip(),
         default_support_username=os.getenv("SUPPORT_USERNAME", "").strip(),
-        developer_name="no and no",
+        developer_name="NO AND NO",
     )
