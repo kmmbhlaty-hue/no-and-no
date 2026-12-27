@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from database import Database, make_message_fingerprint
 from ivasms_client import IvasmsApiError, IvasmsClient
@@ -53,15 +53,24 @@ def format_active_order_text(order: dict) -> str:
     )
 
 
-def active_order_keyboard(order_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def active_order_keyboard(order_id: int, number: str = "") -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if number:
+        rows.append(
             [
-                InlineKeyboardButton(text="🔄 تغيير الرقم", callback_data=f"swap:{order_id}"),
-                InlineKeyboardButton(text="❌ إلغاء الطلب", callback_data=f"cancel:{order_id}"),
+                InlineKeyboardButton(
+                    text=f"📋 نسخ الرقم: {number}",
+                    copy_text=CopyTextButton(text=str(number)),
+                )
             ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔄 تغيير الرقم", callback_data=f"swap:{order_id}"),
+            InlineKeyboardButton(text="❌ إلغاء الطلب", callback_data=f"cancel:{order_id}"),
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _mask_number(number: str) -> str:
@@ -251,16 +260,33 @@ async def poll_messages_loop(
                                     f"(+{a['bonus_usd']:.2f}${t_txt})"
                                 )
                             range_hash = hashlib.md5(order["range_name"].encode("utf-8")).hexdigest()[:12]
-                            repeat_kb = InlineKeyboardMarkup(
-                                inline_keyboard=[
+                            kb_rows: list[list[InlineKeyboardButton]] = []
+                            if otp:
+                                kb_rows.append(
                                     [
                                         InlineKeyboardButton(
-                                            text="🔁 رقم آخر من نفس النطاق",
-                                            callback_data=f"pick:all:{range_hash}",
+                                            text=f"🔑 نسخ الكود: {otp}",
+                                            copy_text=CopyTextButton(text=str(otp)),
                                         )
                                     ]
+                                )
+                            kb_rows.append(
+                                [
+                                    InlineKeyboardButton(
+                                        text="🔁 رقم آخر من نفس النطاق",
+                                        callback_data=f"pick:all:{range_hash}",
+                                    )
                                 ]
                             )
+                            kb_rows.append(
+                                [
+                                    InlineKeyboardButton(
+                                        text="🔙 القائمة الرئيسية",
+                                        callback_data="back_to_main",
+                                    )
+                                ]
+                            )
+                            repeat_kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
                             try:
                                 await bot.send_message(
                                     chat_id=order["user_id"],
@@ -297,7 +323,7 @@ async def poll_messages_loop(
                                     chat_id=order["chat_id"],
                                     message_id=order["message_id"],
                                     text=format_active_order_text(order),
-                                    reply_markup=active_order_keyboard(order["id"]),
+                                    reply_markup=active_order_keyboard(order["id"], order["number"]),
                                     parse_mode="HTML",
                                 )
                             except Exception:

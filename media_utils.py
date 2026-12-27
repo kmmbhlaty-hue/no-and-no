@@ -12,11 +12,11 @@ logger = logging.getLogger(__name__)
 ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 DEFAULT_ASSETS: dict[str, tuple[str, str]] = {
-    "welcome": ("animation", "welcome.gif"),
-    "box": ("animation", "box.gif"),
-    "buy": ("photo", "buy.jpg"),
-    "vip": ("photo", "vip.jpg"),
-    "support": ("photo", "welcome.jpg"),
+    "welcome": ("video", "welcome.mp4"),
+    "box": ("video", "box.mp4"),
+    "buy": ("video", "buy.mp4"),
+    "vip": ("video", "vip.mp4"),
+    "support": ("video", "welcome.mp4"),
 }
 
 # Cache uploaded Telegram file_ids in memory to avoid re-uploading local files
@@ -33,8 +33,8 @@ async def send_section_media(
     inline_markup: InlineKeyboardMarkup | None = None,
 ) -> Message:
     """
-    Send a rich media card (photo, video, or animation/GIF) for a bot section.
-    Priority: Admin custom override in DB -> Built-in asset -> Text fallback.
+    Send a rich media card (video, animation, or photo) for a bot section.
+    Priority: Admin custom override in DB -> Built-in MP4 video -> Text fallback.
     """
     custom = await db.get_setting(f"media_{section}", "")
     media_type: str | None = None
@@ -61,6 +61,7 @@ async def send_section_media(
                     video=media_source,
                     caption=caption,
                     reply_markup=markup,
+                    supports_streaming=True,
                     parse_mode="HTML",
                 )
                 if isinstance(media_source, FSInputFile) and msg.video:
